@@ -22,17 +22,17 @@ as a demo.
 | A10 | No browser E2E, no CI, boilerplate README, missing Drizzle snapshot for `0002`. | Not releasable. |
 
 ## Acceptance Criteria
-- [ ] An uploaded photo is compressed on the phone, stripped of EXIF/GPS, stored, and displayed from storage.
-- [ ] A delivery can only be verified or rejected with its QR token, by staff of the destination kitchen.
-- [ ] No public payload contains a QR token or phone number.
-- [ ] Role and organisation come from the server-side session, never from the request body.
-- [ ] Public totals use received quantities and exclude rejected deliveries.
-- [ ] Each transaction appends to a hash-chained, append-only log whose integrity can be checked in the UI.
-- [ ] Public pages show database data or an error, never sample data.
-- [ ] Recorded procurement can be dispatched without retyping.
-- [ ] Farmers can offer supplies and confirm or dispute purchases; oversight can review compliance and the log.
-- [ ] Form input survives a reload or dropped connection.
-- [ ] Unit tests >80% coverage, Playwright lifecycle test, lint, types and build all pass, and run in CI.
+- [x] An uploaded photo is compressed on the phone, stripped of EXIF/GPS, stored, and displayed from storage.
+- [x] A delivery can only be verified or rejected with its QR token, by staff of the destination kitchen.
+- [x] No public payload contains a QR token or phone number.
+- [x] Role and organisation come from the server-side session, never from the request body.
+- [x] Public totals use received quantities and exclude rejected deliveries.
+- [x] Each transaction appends to a hash-chained, append-only log whose integrity can be checked in the UI.
+- [x] Public pages show database data or an error, never sample data.
+- [x] Recorded procurement can be dispatched without retyping.
+- [x] Farmers can offer supplies and confirm or dispute purchases; oversight can review compliance and the log.
+- [x] Form input survives a reload or dropped connection.
+- [x] Unit tests >80% coverage, Playwright lifecycle test, lint, types and build all pass, and run in CI.
 
 ## Out of Scope
 - Real user authentication. Persona switching remains a **demo** login (as in the MVP spec); real accounts are
