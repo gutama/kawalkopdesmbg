@@ -1,47 +1,40 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
-import { getDatabase } from '@/db/client';
-import { ensureInitializedDatabase } from '@/lib/procurement-service';
+import { getAppDatabase } from '@/lib/app-database';
 import {
   completeDeliveryVerification,
-  listKitchenDeliveries,
   lookupDeliveryByQrToken,
   type CompleteDeliveryVerificationRequest,
   type CompleteDeliveryVerificationResult,
   type DeliveryLookupResult,
 } from '@/lib/receiving';
-import type { DeliveryPassView } from '@/lib/dispatch';
+import { canPerformAction } from '@/lib/session';
+import { getServerPersona } from '@/lib/server-session';
 
-/** Server Action to look up a delivery dispatch by its QR token or verification URL. */
+/** Looks up a delivery addressed to the staff member's kitchen by its scanned QR token. */
 export async function lookupDeliveryByQrTokenAction(
   rawInput: string,
 ): Promise<DeliveryLookupResult> {
-  const db = getDatabase();
-  ensureInitializedDatabase(db);
-  return lookupDeliveryByQrToken(db, rawInput);
+  const { role, kitchenId = 0 } = await getServerPersona();
+  if (!canPerformAction(role, 'VERIFY_DELIVERY')) {
+    return { success: false, error: 'Hanya Petugas Dapur SPPG yang dapat membuka Surat Jalan.' };
+  }
+  return lookupDeliveryByQrToken(getAppDatabase(), rawInput, kitchenId);
 }
 
-/** Server Action to list incoming deliveries for an SPPG kitchen. */
-export async function listKitchenDeliveriesAction(
-  kitchenId: number = 1,
-): Promise<DeliveryPassView[]> {
-  const db = getDatabase();
-  ensureInitializedDatabase(db);
-  return listKitchenDeliveries(db, kitchenId);
-}
-
-/** Server Action to complete two-way Proof-of-Delivery verification and transition to VERIFIED. */
+/** Signs or rejects a delivery. Role and kitchen always come from the session. */
 export async function completeDeliveryVerificationAction(
   request: CompleteDeliveryVerificationRequest,
 ): Promise<CompleteDeliveryVerificationResult> {
-  const db = getDatabase();
-  ensureInitializedDatabase(db);
-  const result = await completeDeliveryVerification(db, request);
+  const { role, kitchenId = 0 } = await getServerPersona();
+  const result = await completeDeliveryVerification(getAppDatabase(), {
+    ...request,
+    role,
+    kitchenId,
+  });
   if (result.success) {
     revalidatePath('/sppg');
-    revalidatePath('/koperasi');
-    revalidatePath('/');
   }
   return result;
 }

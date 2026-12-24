@@ -30,6 +30,14 @@ export type ReportSeverity = (typeof REPORT_SEVERITIES)[number];
 export const REPORT_STATUSES = ["BARU", "DITINDAKLANJUTI", "SELESAI"] as const;
 export type ReportStatus = (typeof REPORT_STATUSES)[number];
 
+/** A farmer's answer to a purchase receipt recorded by the cooperative. */
+export const CONFIRMATION_STATUSES = ["CONFIRMED", "DISPUTED"] as const;
+export type ConfirmationStatus = (typeof CONFIRMATION_STATUSES)[number];
+
+/** Lifecycle of a farmer's supply offer. */
+export const SUPPLY_OFFER_STATUSES = ["OPEN", "ACCEPTED"] as const;
+export type SupplyOfferStatus = (typeof SUPPLY_OFFER_STATUSES)[number];
+
 /** Renders a TypeScript string tuple as a SQL `IN (...)` list for CHECK constraints. */
 function sqlInList(values: readonly string[]) {
   return sql.raw(values.map((value) => `'${value}'`).join(", "));
@@ -150,6 +158,8 @@ export const deliveryItems = sqliteTable(
     /** Supplying farmer; optional when produce is pooled from several farmers. */
     farmerId: integer("farmer_id").references(() => farmers.id, { onDelete: "restrict" }),
     quantity: real("quantity").notNull(),
+    /** Quantity the SPPG kitchen actually accepted; null until inspected. */
+    receivedQuantity: real("received_quantity"),
     /** Price per unit paid to the farmer, in whole Rupiah. */
     unitPrice: integer("unit_price").notNull(),
     /** Line total in whole Rupiah, i.e. round(quantity * unitPrice). */
@@ -158,6 +168,10 @@ export const deliveryItems = sqliteTable(
   },
   (table) => [
     check("delivery_items_quantity_positive", sql`${table.quantity} > 0`),
+    check(
+      "delivery_items_received_quantity_non_negative",
+      sql`${table.receivedQuantity} IS NULL OR ${table.receivedQuantity} >= 0`,
+    ),
     check("delivery_items_unit_price_positive", sql`${table.unitPrice} > 0`),
     check("delivery_items_total_value_non_negative", sql`${table.totalValue} >= 0`),
     index("delivery_items_delivery_id_idx").on(table.deliveryId),
@@ -165,8 +179,8 @@ export const deliveryItems = sqliteTable(
 );
 
 /**
- * Receiving-side verification record. One per delivery, and immutable once
- * written: the migration adds a trigger that aborts any UPDATE.
+ * Receiving-side inspection record, for accepted and rejected deliveries. One per delivery, and immutable once
+ * written: the migrations add triggers that abort any UPDATE or DELETE.
  */
 export const proofOfDelivery = sqliteTable("proof_of_delivery", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -228,6 +242,72 @@ export const communityReports = sqliteTable(
     index("community_reports_category_idx").on(table.category),
     index("community_reports_cooperative_id_idx").on(table.cooperativeId),
     index("community_reports_kitchen_id_idx").on(table.kitchenId),
+  ],
+);
+
+/**
+ * Append-only transaction log. Each row stores the hash of the row before it,
+ * so editing or removing any past row breaks the chain (see `lib/audit.ts`).
+ * The migration adds triggers that abort UPDATE and DELETE.
+ */
+export const auditEvents = sqliteTable("audit_events", {
+  id: integer("id").primaryKey(),
+  action: text("action").notNull(),
+  entityType: text("entity_type").notNull(),
+  entityId: integer("entity_id").notNull(),
+  actorRole: text("actor_role").notNull(),
+  /** Canonical JSON facts about the transaction; never contains personal data. */
+  payload: text("payload").notNull(),
+  occurredAt: text("occurred_at").notNull(),
+  prevHash: text("prev_hash").notNull().unique(),
+  hash: text("hash").notNull().unique(),
+});
+
+/** Farmer's one-time confirmation or dispute of a recorded purchase. */
+export const purchaseConfirmations = sqliteTable(
+  "purchase_confirmations",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    deliveryItemId: integer("delivery_item_id")
+      .notNull()
+      .unique()
+      .references(() => deliveryItems.id, { onDelete: "cascade" }),
+    status: text("status", { enum: CONFIRMATION_STATUSES }).notNull(),
+    note: text("note"),
+    createdAt: createdAt(),
+  },
+  (table) => [
+    check(
+      "purchase_confirmations_status_valid",
+      sql`${table.status} IN (${sqlInList(CONFIRMATION_STATUSES)})`,
+    ),
+  ],
+);
+
+/** Produce a farmer offers to their cooperative ahead of a purchase. */
+export const supplyOffers = sqliteTable(
+  "supply_offers",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    farmerId: integer("farmer_id")
+      .notNull()
+      .references(() => farmers.id, { onDelete: "restrict" }),
+    commodityId: integer("commodity_id")
+      .notNull()
+      .references(() => commodities.id, { onDelete: "restrict" }),
+    quantity: real("quantity").notNull(),
+    /** Calendar date (YYYY-MM-DD, Asia/Jakarta) the produce is ready. */
+    availableDate: text("available_date").notNull(),
+    status: text("status", { enum: SUPPLY_OFFER_STATUSES }).notNull().default("OPEN"),
+    createdAt: createdAt(),
+  },
+  (table) => [
+    check("supply_offers_quantity_positive", sql`${table.quantity} > 0`),
+    check(
+      "supply_offers_status_valid",
+      sql`${table.status} IN (${sqlInList(SUPPLY_OFFER_STATUSES)})`,
+    ),
+    index("supply_offers_farmer_id_idx").on(table.farmerId),
   ],
 );
 
@@ -321,3 +401,6 @@ export type ProofOfDelivery = typeof proofOfDelivery.$inferSelect;
 export type NewProofOfDelivery = typeof proofOfDelivery.$inferInsert;
 export type CommunityReport = typeof communityReports.$inferSelect;
 export type NewCommunityReport = typeof communityReports.$inferInsert;
+export type AuditEvent = typeof auditEvents.$inferSelect;
+export type PurchaseConfirmation = typeof purchaseConfirmations.$inferSelect;
+export type SupplyOffer = typeof supplyOffers.$inferSelect;

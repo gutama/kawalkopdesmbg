@@ -2,11 +2,13 @@ import React from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { PublicTransparencyDashboard } from '@/components/public-transparency-dashboard';
-import { DEFAULT_PUBLIC_TRANSPARENCY_SNAPSHOT } from '@/lib/transparency';
+import { createSeededSnapshots } from './helpers/snapshots';
+
+const { transparency: SNAPSHOT } = createSeededSnapshots();
 
 describe('PublicTransparencyDashboard UI Component', () => {
   it('renders live KPI cards, commodity breakdown table, and verified delivery cards', () => {
-    render(<PublicTransparencyDashboard />);
+    render(<PublicTransparencyDashboard initialSnapshot={SNAPSHOT} />);
 
     expect(
       screen.getByRole('heading', {
@@ -30,7 +32,7 @@ describe('PublicTransparencyDashboard UI Component', () => {
   });
 
   it('filters deliveries and KPIs by cooperative, kitchen, status, and search query', () => {
-    render(<PublicTransparencyDashboard />);
+    render(<PublicTransparencyDashboard initialSnapshot={SNAPSHOT} />);
 
     // Filter by Banyumas Cooperative (id = 2)
     const coopSelect = screen.getByLabelText(/Filter Koperasi Desa/i);
@@ -52,7 +54,7 @@ describe('PublicTransparencyDashboard UI Component', () => {
     expect(screen.getByTestId('kpi-total-funds')).toHaveTextContent('Rp 5.580.000');
 
     // Search for non-existent keyword to verify empty state
-    const searchInput = screen.getByLabelText(/Cari Komoditas, Desa, atau Token QR/i);
+    const searchInput = screen.getByLabelText(/Cari Komoditas atau Desa/i);
     fireEvent.change(searchInput, { target: { value: 'KomoditasTidakAdaXYZ' } });
     expect(
       screen.getByText(/Belum Ada Pengiriman yang Sesuai Filter/i),
@@ -65,9 +67,9 @@ describe('PublicTransparencyDashboard UI Component', () => {
   it('opens and closes the immutable Proof-of-Delivery receipt modal and supports refresh', async () => {
     const refreshMock = vi
       .fn()
-      .mockResolvedValue(DEFAULT_PUBLIC_TRANSPARENCY_SNAPSHOT);
+      .mockResolvedValue(SNAPSHOT);
 
-    render(<PublicTransparencyDashboard onRefreshSnapshot={refreshMock} />);
+    render(<PublicTransparencyDashboard initialSnapshot={SNAPSHOT} onRefreshSnapshot={refreshMock} />);
 
     // Open PoD modal for a verified delivery
     const viewPodButtons = screen.getAllByRole('button', {
@@ -97,10 +99,11 @@ describe('PublicTransparencyDashboard UI Component', () => {
   });
 
   it('formats UTC Proof-of-Delivery timestamps in WIB with accurate UTC+7 calendar day rollover', () => {
+    const targetId = SNAPSHOT.deliveries.find((d) => d.proofOfDelivery?.verifiedAtIso === '2026-10-15T00:45:00.000Z')?.id;
     const customSnapshot = {
-      ...DEFAULT_PUBLIC_TRANSPARENCY_SNAPSHOT,
-      deliveries: DEFAULT_PUBLIC_TRANSPARENCY_SNAPSHOT.deliveries.map((d, idx) =>
-        idx === 1 && d.proofOfDelivery
+      ...SNAPSHOT,
+      deliveries: SNAPSHOT.deliveries.map((d) =>
+        d.id === targetId && d.proofOfDelivery
           ? {
               ...d,
               proofOfDelivery: {
@@ -116,5 +119,30 @@ describe('PublicTransparencyDashboard UI Component', () => {
 
     expect(screen.getByText(/2026-10-14 06:15 WIB/)).toBeInTheDocument();
     expect(screen.getByText(/2026-10-14 08:05 WIB/)).toBeInTheDocument();
+  });
+
+  it('filters by delivery date range and keeps old data when a refresh fails', async () => {
+    const onRefresh = vi.fn().mockRejectedValue(new Error('offline'));
+    render(<PublicTransparencyDashboard initialSnapshot={SNAPSHOT} onRefreshSnapshot={onRefresh} />);
+
+    fireEvent.change(screen.getByLabelText('Dari Tanggal'), { target: { value: '2026-10-15' } });
+    fireEvent.change(screen.getByLabelText('Sampai Tanggal'), { target: { value: '2026-10-15' } });
+    expect(screen.getByTestId('kpi-total-funds')).toHaveTextContent('Rp 10.731.000');
+
+    fireEvent.click(screen.getByRole('button', { name: /Segarkan Data/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/belum bisa dimuat/i);
+    expect(screen.getByTestId('kpi-total-funds')).toHaveTextContent('Rp 10.731.000');
+  });
+
+  it('shows rejected deliveries with their reason instead of counting them', () => {
+    const [first, ...rest] = SNAPSHOT.deliveries;
+    render(
+      <PublicTransparencyDashboard
+        initialSnapshot={{ ...SNAPSHOT, deliveries: [{ ...first, status: 'REJECTED' }, ...rest] }}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Ditolak' }));
+    expect(screen.getByText('DITOLAK DAPUR SPPG')).toBeInTheDocument();
+    expect(screen.getByTestId('kpi-total-funds')).toHaveTextContent('Rp 0');
   });
 });

@@ -1,4 +1,4 @@
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import type { AppDatabase } from '@/db/client';
 import { runMigrations } from '@/db/migrate';
 import {
@@ -8,13 +8,17 @@ import {
   deliveryItems,
   farmers,
   kitchens,
+  supplyOffers,
   type Commodity,
   type Cooperative,
+  type Delivery,
   type DeliveryStatus,
   type Farmer,
   type Kitchen,
 } from '@/db/schema';
 import { seedDatabase } from '@/db/seed';
+import { appendAuditEvent } from '@/lib/audit';
+import { todayInJakarta } from '@/lib/dates';
 import {
   calculateLineTotal,
   evaluateFairPrice,
@@ -45,20 +49,34 @@ export interface ProcurementLedgerItem {
   readonly evaluation: FairPriceEvaluation;
 }
 
+/** Open offer from a member farmer, ready to be turned into a purchase. */
+export interface OpenSupplyOffer {
+  readonly id: number;
+  readonly farmerId: number;
+  readonly farmerName: string;
+  readonly commodityId: number;
+  readonly commodityName: string;
+  readonly unit: Commodity['unit'];
+  readonly quantity: number;
+  readonly availableDate: string;
+}
+
 /** Complete workspace payload for the Cooperative Procurement & Dispatch portal. */
 export interface CooperativeProcurementWorkspace {
   readonly cooperative: Cooperative;
-  readonly cooperatives: readonly Cooperative[];
   readonly kitchens: readonly Kitchen[];
   readonly farmers: readonly Farmer[];
   readonly commodities: readonly Commodity[];
   readonly items: readonly ProcurementLedgerItem[];
+  readonly openOffers: readonly OpenSupplyOffer[];
   readonly summary: ProcurementSummary;
 }
 
 /** Request payload for recording a local farmer produce procurement entry. */
 export interface RecordFarmerProcurementRequest extends ProcurementInput {
   readonly role: UserRole;
+  /** Supply offer this purchase fulfils; it is marked `ACCEPTED`. */
+  readonly offerId?: number | null;
 }
 
 /** Result returned when recording a local farmer produce procurement entry. */
@@ -72,10 +90,16 @@ export type RecordFarmerProcurementResult =
       readonly error: string;
     };
 
-/** Ensures the database has migrations applied and seed data loaded before serving requests. */
+const initializedDatabases = new WeakSet<AppDatabase>();
+
+/** Applies migrations and loads demo data once per connection before serving requests. */
 export function ensureInitializedDatabase(db: AppDatabase): void {
+  if (initializedDatabases.has(db)) {
+    return;
+  }
   runMigrations(db);
   seedDatabase(db);
+  initializedDatabases.add(db);
 }
 
 /**
@@ -85,14 +109,16 @@ export function ensureInitializedDatabase(db: AppDatabase): void {
  */
 export function getCooperativeProcurementWorkspace(
   db: AppDatabase,
-  cooperativeId: number = 1,
+  cooperativeId: number,
 ): CooperativeProcurementWorkspace {
-  const allCooperatives = db.select().from(cooperatives).all();
-  const activeCooperative =
-    allCooperatives.find((coop) => coop.id === cooperativeId) ?? allCooperatives[0];
+  const activeCooperative = db
+    .select()
+    .from(cooperatives)
+    .where(eq(cooperatives.id, cooperativeId))
+    .get();
 
   if (!activeCooperative) {
-    throw new Error('No cooperatives found in database.');
+    throw new Error(`Cooperative ${cooperativeId} was not found.`);
   }
 
   const allKitchens = db.select().from(kitchens).all();
@@ -146,6 +172,24 @@ export function getCooperativeProcurementWorkspace(
     evaluation: evaluateFairPrice(row.unitPrice, row.benchmarkPrice),
   }));
 
+  const openOffers = db
+    .select({
+      id: supplyOffers.id,
+      farmerId: farmers.id,
+      farmerName: farmers.name,
+      commodityId: commodities.id,
+      commodityName: commodities.name,
+      unit: commodities.unit,
+      quantity: supplyOffers.quantity,
+      availableDate: supplyOffers.availableDate,
+    })
+    .from(supplyOffers)
+    .innerJoin(farmers, eq(supplyOffers.farmerId, farmers.id))
+    .innerJoin(commodities, eq(supplyOffers.commodityId, commodities.id))
+    .where(and(eq(farmers.cooperativeId, activeCooperative.id), eq(supplyOffers.status, 'OPEN')))
+    .orderBy(supplyOffers.availableDate)
+    .all();
+
   const summary = summarizeProcurementItems(
     items.map((item) => ({
       quantity: item.quantity,
@@ -156,13 +200,44 @@ export function getCooperativeProcurementWorkspace(
 
   return {
     cooperative: activeCooperative,
-    cooperatives: allCooperatives,
     kitchens: allKitchens,
     farmers: coopFarmers,
     commodities: allCommodities,
     items,
+    openOffers,
     summary,
   };
+}
+
+/** Finds the cooperative's open procurement pool. */
+function findDraftDelivery(db: AppDatabase, cooperativeId: number): Delivery | undefined {
+  return db
+    .select()
+    .from(deliveries)
+    .where(and(eq(deliveries.cooperativeId, cooperativeId), eq(deliveries.status, 'DRAFT')))
+    .get();
+}
+
+/** Opens a new procurement pool, provisionally addressed to a kitchen in the same regency. */
+function createDraftDelivery(db: AppDatabase, cooperative: Cooperative): Delivery | null {
+  const allKitchens = db.select().from(kitchens).all();
+  const kitchen =
+    allKitchens.find((candidate) => candidate.regency === cooperative.regency) ?? allKitchens[0];
+  if (!kitchen) {
+    return null;
+  }
+  return db
+    .insert(deliveries)
+    .values({
+      cooperativeId: cooperative.id,
+      kitchenId: kitchen.id,
+      scheduledDate: todayInJakarta(),
+      status: 'DRAFT',
+      // Replaced by a dispatch token once the pool is sent.
+      qrToken: `mbg_draft_${globalThis.crypto.randomUUID()}`,
+    })
+    .returning()
+    .get();
 }
 
 /**
@@ -214,59 +289,71 @@ export function recordFarmerProcurement(
     return { success: false, error: 'Komoditas pangan tidak ditemukan.' };
   }
 
+  const offerId = request.offerId ?? null;
+  if (offerId !== null) {
+    const offer = db.select().from(supplyOffers).where(eq(supplyOffers.id, offerId)).get();
+    if (
+      !offer ||
+      offer.status !== 'OPEN' ||
+      offer.farmerId !== farmer.id ||
+      offer.commodityId !== commodity.id
+    ) {
+      return { success: false, error: 'Tawaran panen sudah tidak berlaku atau tidak cocok.' };
+    }
+  }
+
   const totalValue = calculateLineTotal(quantity, unitPrice);
   const evaluation = evaluateFairPrice(unitPrice, commodity.benchmarkPrice);
 
-  // Locate an existing DRAFT delivery for this cooperative or create one linked to a regional kitchen
-  const existingDraft = db
-    .select()
-    .from(deliveries)
-    .where(eq(deliveries.cooperativeId, cooperative.id))
-    .all()
-    .find((delivery) => delivery.status === 'DRAFT');
+  const recorded = db.$client
+    .transaction(() => {
+      const targetDelivery =
+        findDraftDelivery(db, cooperative.id) ?? createDraftDelivery(db, cooperative);
+      if (!targetDelivery) {
+        return null;
+      }
 
-  let targetDelivery = existingDraft;
-  if (!targetDelivery) {
-    const allKitchens = db.select().from(kitchens).all();
-    const matchingKitchen =
-      allKitchens.find((kitchen) => kitchen.regency === cooperative.regency) ??
-      allKitchens[0];
+      const insertedItem = db
+        .insert(deliveryItems)
+        .values({
+          deliveryId: targetDelivery.id,
+          commodityId: commodity.id,
+          farmerId: farmer.id,
+          quantity,
+          unitPrice,
+          totalValue,
+        })
+        .returning()
+        .get();
 
-    if (!matchingKitchen) {
-      return { success: false, error: 'Belum ada Dapur SPPG tujuan yang terdaftar.' };
-    }
+      if (offerId !== null) {
+        db.update(supplyOffers)
+          .set({ status: 'ACCEPTED' })
+          .where(eq(supplyOffers.id, offerId))
+          .run();
+      }
 
-    const todayIso = new Date().toISOString().slice(0, 10);
-    const bytes = new Uint8Array(8);
-    globalThis.crypto.getRandomValues(bytes);
-    const randomSuffix = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-    const qrToken = `mbg_draft_${cooperative.id}_${todayIso.replace(/-/g, '')}_${randomSuffix}`;
-
-    targetDelivery = db
-      .insert(deliveries)
-      .values({
-        cooperativeId: cooperative.id,
-        kitchenId: matchingKitchen.id,
-        scheduledDate: todayIso,
-        status: 'DRAFT',
-        qrToken,
-      })
-      .returning()
-      .get();
-  }
-
-  const insertedItem = db
-    .insert(deliveryItems)
-    .values({
-      deliveryId: targetDelivery.id,
-      commodityId: commodity.id,
-      farmerId: farmer.id,
-      quantity,
-      unitPrice,
-      totalValue,
+      appendAuditEvent(db, {
+        action: 'PROCUREMENT_RECORDED',
+        entityType: 'delivery_item',
+        entityId: insertedItem.id,
+        actorRole: request.role,
+        payload: {
+          cooperativeId: cooperative.id,
+          commodityId: commodity.id,
+          quantity,
+          unitPrice,
+          benchmarkPrice: commodity.benchmarkPrice,
+        },
+      });
+      return { targetDelivery, insertedItem };
     })
-    .returning()
-    .get();
+    .immediate();
+
+  if (!recorded) {
+    return { success: false, error: 'Belum ada Dapur SPPG tujuan yang terdaftar.' };
+  }
+  const { targetDelivery, insertedItem } = recorded;
 
   return {
     success: true,

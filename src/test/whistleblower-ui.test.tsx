@@ -4,17 +4,21 @@ import { describe, expect, it, vi } from 'vitest';
 import { PublicTransparencyDashboard } from '@/components/public-transparency-dashboard';
 import { SessionProvider } from '@/components/session-provider';
 import { WhistleblowerPortal } from '@/components/whistleblower-portal';
-import {
-  DEFAULT_PUBLIC_WHISTLEBLOWER_SNAPSHOT,
-  type SubmitCommunityReportInput,
-  type TriageCommunityReportInput,
-} from '@/lib/whistleblower';
+import type { SubmitCommunityReportInput, TriageCommunityReportInput } from '@/lib/whistleblower';
+import { createSeededSnapshots } from './helpers/snapshots';
+
+const { transparency: TRANSPARENCY, reports: SNAPSHOT } = createSeededSnapshots();
+const unused = () => Promise.reject(new Error('not expected in this test'));
 
 describe('WhistleblowerPortal UI & Delivery Card Integration', () => {
   it('renders KPI summary cards and privacy-masked report feed without exposing contact numbers', () => {
     render(
       <SessionProvider initialRole="PUBLIC_OBSERVER">
-        <WhistleblowerPortal initialSnapshot={DEFAULT_PUBLIC_WHISTLEBLOWER_SNAPSHOT} />
+        <WhistleblowerPortal
+          initialSnapshot={SNAPSHOT}
+          onSubmitReport={unused}
+          onTriageReport={unused}
+        />
       </SessionProvider>,
     );
 
@@ -35,7 +39,11 @@ describe('WhistleblowerPortal UI & Delivery Card Integration', () => {
   it('filters reports by status, category, cooperative, and search keyword', () => {
     render(
       <SessionProvider initialRole="PUBLIC_OBSERVER">
-        <WhistleblowerPortal initialSnapshot={DEFAULT_PUBLIC_WHISTLEBLOWER_SNAPSHOT} />
+        <WhistleblowerPortal
+          initialSnapshot={SNAPSHOT}
+          onSubmitReport={unused}
+          onTriageReport={unused}
+        />
       </SessionProvider>,
     );
 
@@ -77,7 +85,7 @@ describe('WhistleblowerPortal UI & Delivery Card Integration', () => {
       return {
         success: true as const,
         report: {
-          ...DEFAULT_PUBLIC_WHISTLEBLOWER_SNAPSHOT.reports[0],
+          ...SNAPSHOT.reports[0],
           id: 99,
           category: input.category,
           severity: input.severity,
@@ -99,9 +107,10 @@ describe('WhistleblowerPortal UI & Delivery Card Integration', () => {
     render(
       <SessionProvider initialRole="PUBLIC_OBSERVER">
         <WhistleblowerPortal
-          initialSnapshot={DEFAULT_PUBLIC_WHISTLEBLOWER_SNAPSHOT}
+          initialSnapshot={SNAPSHOT}
           initialDeliveryId={3}
           onSubmitReport={onSubmitReport}
+          onTriageReport={unused}
         />
       </SessionProvider>,
     );
@@ -143,7 +152,7 @@ describe('WhistleblowerPortal UI & Delivery Card Integration', () => {
     const triagedInputs: TriageCommunityReportInput[] = [];
     const onTriageReport = vi.fn(async (input: TriageCommunityReportInput) => {
       triagedInputs.push(input);
-      const target = DEFAULT_PUBLIC_WHISTLEBLOWER_SNAPSHOT.reports.find(
+      const target = SNAPSHOT.reports.find(
         (r) => r.id === input.reportId,
       )!;
       return {
@@ -166,13 +175,16 @@ describe('WhistleblowerPortal UI & Delivery Card Integration', () => {
     render(
       <SessionProvider initialRole="KOPERASI_ADMIN">
         <WhistleblowerPortal
-          initialSnapshot={DEFAULT_PUBLIC_WHISTLEBLOWER_SNAPSHOT}
+          initialSnapshot={SNAPSHOT}
+          onSubmitReport={unused}
           onTriageReport={onTriageReport}
         />
       </SessionProvider>,
     );
 
-    const triageBtn = screen.getByTestId('triage-btn-3');
+    // Report 3 is about another cooperative
+    expect(screen.queryByTestId('triage-btn-3')).not.toBeInTheDocument();
+    const triageBtn = screen.getByTestId('triage-btn-2');
     fireEvent.click(triageBtn);
 
     expect(screen.getByRole('dialog')).toBeInTheDocument();
@@ -192,7 +204,7 @@ describe('WhistleblowerPortal UI & Delivery Card Integration', () => {
       expect(onTriageReport).toHaveBeenCalledTimes(1);
     });
 
-    expect(triagedInputs[0].reportId).toBe(3);
+    expect(triagedInputs[0].reportId).toBe(2);
     expect(triagedInputs[0].newStatus).toBe('SELESAI');
     expect(
       screen.getByText(/Harga acuan ayam ras sudah disesuaikan bersama tim pemda minggu ini/i),
@@ -200,7 +212,7 @@ describe('WhistleblowerPortal UI & Delivery Card Integration', () => {
   });
 
   it('renders Laporkan Kendala quick-action links on every delivery card in PublicTransparencyDashboard', () => {
-    render(<PublicTransparencyDashboard />);
+    render(<PublicTransparencyDashboard initialSnapshot={TRANSPARENCY} />);
 
     const link1 = screen.getByTestId('report-delivery-link-1');
     const link2 = screen.getByTestId('report-delivery-link-2');
@@ -209,5 +221,43 @@ describe('WhistleblowerPortal UI & Delivery Card Integration', () => {
     expect(link1).toHaveAttribute('href', '/laporan?deliveryId=1');
     expect(link2).toHaveAttribute('href', '/laporan?deliveryId=2');
     expect(link3).toHaveAttribute('href', '/laporan?deliveryId=3');
+  });
+
+  it('attaches a photo, survives a lost connection and never saves contact details', async () => {
+    const onSubmitReport = vi.fn().mockRejectedValue(new Error('offline'));
+    render(
+      <SessionProvider initialRole="PUBLIC_OBSERVER">
+        <WhistleblowerPortal
+          initialSnapshot={SNAPSHOT}
+          initialDeliveryId={1}
+          onSubmitReport={onSubmitReport}
+          onTriageReport={unused}
+        />
+      </SessionProvider>,
+    );
+    fireEvent.change(screen.getByLabelText(/Judul Ringkas Kendala/i), {
+      target: { value: 'Beras tercampur kerikil' },
+    });
+    fireEvent.change(screen.getByLabelText(/Kronologi & Detail Lapangan/i), {
+      target: { value: 'Ditemukan kerikil di dua karung beras pagi ini.' },
+    });
+    fireEvent.change(screen.getByLabelText(/Nomor WhatsApp \/ Kontak Internal/i), {
+      target: { value: '081234567890' },
+    });
+    fireEvent.change(screen.getByLabelText(/Foto/i), {
+      target: { files: [new File(['foto'], 'beras.jpg', { type: 'image/jpeg' })] },
+    });
+    expect(await screen.findByText(/Foto siap dilampirkan/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Kirim Laporan Aman/i }));
+    expect(await screen.findByText(/Sinyal terputus/i)).toBeInTheDocument();
+    expect(onSubmitReport).toHaveBeenCalledWith(
+      expect.objectContaining({ photoData: expect.stringMatching(/^data:image\/jpeg/) }),
+    );
+    expect(screen.getByLabelText(/Judul Ringkas Kendala/i)).toHaveValue('Beras tercampur kerikil');
+
+    const saved = JSON.stringify([{ ...window.sessionStorage }, { ...window.localStorage }]);
+    expect(saved).toContain('Beras tercampur kerikil');
+    expect(saved).not.toContain('081234567890');
   });
 });

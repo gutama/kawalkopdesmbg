@@ -4,9 +4,6 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
-  Building2,
-  ChefHat,
-  Eye,
   Menu,
   ShieldCheck,
   Sprout,
@@ -15,13 +12,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useSession } from '@/components/session-provider';
-import type { UserRole } from '@/lib/session';
-
-const ROLE_ICON: Record<UserRole, React.ComponentType<{ className?: string }>> = {
-  KOPERASI_ADMIN: Building2,
-  SPPG_STAFF: ChefHat,
-  PUBLIC_OBSERVER: Eye,
-};
+import { ROLE_ICON } from '@/components/role-icon';
 
 /**
  * Responsive application header containing the KawalKopdesMBG brand identity,
@@ -52,7 +43,7 @@ export function AppHeader() {
           <div
             role="group"
             aria-label="Pilih Peran Pengguna"
-            className="grid grid-cols-3 gap-1.5 sm:flex sm:items-center"
+            className="grid grid-cols-2 gap-1.5 min-[420px]:grid-cols-3 sm:flex sm:flex-wrap sm:items-center"
           >
             {personas.map((item) => {
               const Icon = ROLE_ICON[item.role];

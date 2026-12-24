@@ -1,16 +1,36 @@
-import { desc, eq } from 'drizzle-orm';
+import { and, desc, eq, ne } from 'drizzle-orm';
 import type { AppDatabase } from '@/db/client';
 import {
   deliveries,
+  deliveryItems,
   proofOfDelivery,
   type DeliveryStatus,
 } from '@/db/schema';
+import { appendAuditEvent, digestDeliveryRecord } from '@/lib/audit';
 import {
   extractQrToken,
   getDeliveryPassById,
   type DeliveryPassView,
 } from '@/lib/dispatch';
+import {
+  PhotoValidationError,
+  decodePhotoDataUrl,
+  getPhotoStorage,
+  type PhotoStorage,
+} from '@/lib/photo-storage';
+import {
+  validateInspectionChecklist,
+  type ItemInspectionInput,
+} from '@/lib/receiving-checklist';
 import { canPerformAction, type UserRole } from '@/lib/session';
+
+export * from '@/lib/receiving-checklist';
+
+/** Most recent deliveries shown in a kitchen's receiving queue. */
+const KITCHEN_QUEUE_LIMIT = 50;
+
+/** Shortest explanation accepted when a kitchen refuses a delivery. */
+const MIN_REJECTION_REASON_LENGTH = 10;
 
 /** Allowed forward state transitions for a delivery dispatch. */
 const VALID_STATUS_TRANSITIONS: Record<DeliveryStatus, readonly DeliveryStatus[]> = {
@@ -20,73 +40,35 @@ const VALID_STATUS_TRANSITIONS: Record<DeliveryStatus, readonly DeliveryStatus[]
   REJECTED: [],
 };
 
-/** Quantity comparison outcome when an SPPG kitchen inspects a delivered line item. */
-export type ItemInspectionStatus = 'MATCH' | 'SHORTAGE' | 'SURPLUS';
-
-/** Detailed quantity comparison for a single inspected line item. */
-export interface ItemInspectionEvaluation {
-  readonly dispatchedQuantity: number;
-  readonly receivedQuantity: number;
-  readonly deviation: number;
-  readonly status: ItemInspectionStatus;
-  readonly hasDiscrepancy: boolean;
-  readonly label: string;
-}
-
-/** Input item shape for validating the SPPG receiving inspection checklist. */
-export interface ItemInspectionInput {
-  readonly itemId: number;
-  readonly commodityName: string;
-  readonly unit: string;
-  readonly dispatchedQuantity: number;
-  readonly receivedQuantity: number;
-  readonly checked: boolean;
-}
-
-/** Validation outcome for the SPPG receiving inspection checklist. */
-export type InspectionChecklistValidationResult =
-  | {
-      readonly success: true;
-      readonly items: readonly ItemInspectionInput[];
-      readonly hasAnyDiscrepancy: boolean;
-      readonly generatedNote: string;
-    }
-  | {
-      readonly success: false;
-      readonly error: string;
-    };
-
 /** Lookup outcome when searching for a delivery by QR token. */
 export type DeliveryLookupResult =
   | { readonly success: true; readonly delivery: DeliveryPassView }
   | { readonly success: false; readonly error: string };
 
-/** Output metadata from normalizing/compressing and storing a Proof-of-Delivery photo. */
-export interface StoredPodPhoto {
-  readonly photoPath: string;
-  readonly compressedSizeKb: number;
-}
+/** One line of the kitchen's inspection. Everything else is read from the database. */
+export type InspectedItem = Pick<ItemInspectionInput, 'itemId' | 'receivedQuantity' | 'checked'>;
 
-/** Request payload for completing two-way SPPG Proof-of-Delivery verification. */
+/** Request payload for completing the two-way SPPG receiving handshake. */
 export interface CompleteDeliveryVerificationRequest {
   readonly role: UserRole;
+  /** Kitchen the staff member works for; must be the delivery's destination. */
+  readonly kitchenId: number;
   readonly deliveryId: number;
+  /** Token scanned from the driver's Surat Jalan, proving the goods are present. */
+  readonly qrToken: string;
+  /** `REJECT` refuses the whole delivery and requires a reason in `signOffNote`. */
+  readonly decision: 'ACCEPT' | 'REJECT';
   readonly receiverName: string;
   readonly signOffNote?: string;
+  /** Compressed photo as a JPEG data URL. */
   readonly photoData: string;
-  readonly inspectionItems: readonly ItemInspectionInput[];
+  readonly inspectionItems: readonly InspectedItem[];
 }
 
-/** Result returned when completing a Proof-of-Delivery verification. */
+/** Result returned when completing the receiving handshake. */
 export type CompleteDeliveryVerificationResult =
-  | {
-      readonly success: true;
-      readonly delivery: DeliveryPassView;
-    }
-  | {
-      readonly success: false;
-      readonly error: string;
-    };
+  | { readonly success: true; readonly delivery: DeliveryPassView }
+  | { readonly success: false; readonly error: string };
 
 /**
  * Checks whether a delivery can legally transition from `currentStatus` to `targetStatus`.
@@ -100,252 +82,158 @@ export function canTransitionDeliveryStatus(
 }
 
 /**
- * Evaluates the physical quantity received at the SPPG kitchen against the
- * quantity stated on the cooperative's *Surat Jalan Digital*.
- */
-export function evaluateItemInspection(
-  dispatchedQuantity: number,
-  receivedQuantity: number,
-): ItemInspectionEvaluation {
-  const deviation = Math.round((receivedQuantity - dispatchedQuantity) * 100) / 100;
-
-  if (deviation === 0) {
-    return {
-      dispatchedQuantity,
-      receivedQuantity,
-      deviation: 0,
-      status: 'MATCH',
-      hasDiscrepancy: false,
-      label: 'Sesuai Surat Jalan',
-    };
-  }
-
-  if (deviation < 0) {
-    return {
-      dispatchedQuantity,
-      receivedQuantity,
-      deviation,
-      status: 'SHORTAGE',
-      hasDiscrepancy: true,
-      label: `Selisih Kurang (${deviation})`,
-    };
-  }
-
-  return {
-    dispatchedQuantity,
-    receivedQuantity,
-    deviation,
-    status: 'SURPLUS',
-    hasDiscrepancy: true,
-    label: `Selisih Lebih (+${deviation})`,
-  };
-}
-
-/**
- * Validates that every line item in the delivery has been physically inspected
- * (`checked === true`) and has a non-negative received quantity, producing an
- * audit summary note of any quantity deviations.
- */
-export function validateInspectionChecklist(
-  items: readonly ItemInspectionInput[],
-): InspectionChecklistValidationResult {
-  if (!Array.isArray(items) || items.length === 0) {
-    return {
-      success: false,
-      error: 'Tidak ada item komoditas untuk diperiksa pada Surat Jalan ini.',
-    };
-  }
-
-  const discrepancyLines: string[] = [];
-  for (const item of items) {
-    if (!item.checked) {
-      return {
-        success: false,
-        error: `Harap centang pemeriksaan fisik untuk komoditas ${item.commodityName}.`,
-      };
-    }
-    if (!Number.isFinite(item.receivedQuantity) || item.receivedQuantity < 0) {
-      return {
-        success: false,
-        error: `Jumlah diterima untuk ${item.commodityName} tidak boleh negatif.`,
-      };
-    }
-
-    const evaluation = evaluateItemInspection(
-      item.dispatchedQuantity,
-      item.receivedQuantity,
-    );
-    if (evaluation.hasDiscrepancy) {
-      discrepancyLines.push(
-        `${item.commodityName}: diterima ${item.receivedQuantity} ${item.unit} dari ${item.dispatchedQuantity} ${item.unit} (${evaluation.label})`,
-      );
-    }
-  }
-
-  const hasAnyDiscrepancy = discrepancyLines.length > 0;
-  const generatedNote = hasAnyDiscrepancy
-    ? `Catatan selisih pemeriksaan: ${discrepancyLines.join('; ')}.`
-    : 'Seluruh komoditas diterima lengkap sesuai takaran Surat Jalan Digital.';
-
-  return {
-    success: true,
-    items,
-    hasAnyDiscrepancy,
-    generatedNote,
-  };
-}
-
-/**
- * Normalizes and records a compressed Proof-of-Delivery photo path for low-bandwidth
- * rural storage, calculating the compressed payload size in kilobytes.
- */
-export function compressAndStorePodPhoto(
-  deliveryId: number,
-  rawPhotoData: string,
-): StoredPodPhoto {
-  const trimmed = rawPhotoData.trim();
-  if (!trimmed) {
-    throw new Error('Photo data cannot be empty');
-  }
-
-  const input = `${deliveryId}:${trimmed}`;
-  let h1 = 0xdeadbeef ^ input.length;
-  let h2 = 0x41c6ce57 ^ input.length;
-  for (let i = 0; i < input.length; i++) {
-    const ch = input.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  const hashSuffix = (
-    (h1 >>> 0).toString(16).padStart(8, '0') +
-    (h2 >>> 0).toString(16).padStart(8, '0')
-  ).slice(0, 10);
-
-  const photoPath = trimmed.startsWith('/uploads/pod/')
-    ? trimmed
-    : `/uploads/pod/pod-delivery-${deliveryId}-${hashSuffix}.jpg`;
-
-  const estimatedBytes = Math.max(12_800, Math.min(85_000, trimmed.length * 320));
-  const compressedSizeKb = Math.round((estimatedBytes / 1024) * 10) / 10;
-
-  return {
-    photoPath,
-    compressedSizeKb,
-  };
-}
-
-/**
- * Atomically records an immutable Proof-of-Delivery (`proof_of_delivery`) receipt
- * and transitions the delivery status from `DISPATCHED` to `VERIFIED`.
+ * Records the kitchen's inspection as an immutable receipt and moves the
+ * delivery from `DISPATCHED` to `VERIFIED` or `REJECTED`.
+ *
+ * Dispatched quantities come from the database, so the browser can only state
+ * what arrived, never what was sent.
  */
 export async function completeDeliveryVerification(
   db: AppDatabase,
   request: CompleteDeliveryVerificationRequest,
+  storage: PhotoStorage = getPhotoStorage(),
 ): Promise<CompleteDeliveryVerificationResult> {
+  const fail = (error: string): CompleteDeliveryVerificationResult => ({ success: false, error });
+
   if (!canPerformAction(request.role, 'VERIFY_DELIVERY')) {
-    return {
-      success: false,
-      error:
-        'Hanya Petugas Dapur SPPG (SPPG_STAFF) yang berwenang mengesahkan Bukti Terima pengiriman.',
-    };
+    return fail(
+      'Hanya Petugas Dapur SPPG (SPPG_STAFF) yang berwenang mengesahkan Bukti Terima pengiriman.',
+    );
   }
 
-  const receiverName =
-    typeof request.receiverName === 'string' ? request.receiverName.trim() : '';
-  if (receiverName.length < 3) {
-    return {
-      success: false,
-      error: 'Masukkan nama lengkap & jabatan petugas penerima di Dapur SPPG.',
-    };
-  }
-
-  const photoData =
-    typeof request.photoData === 'string' ? request.photoData.trim() : '';
-  if (!photoData) {
-    return {
-      success: false,
-      error:
-        'Foto bukti komoditas belum dilampirkan. Yuk ambil atau unggah foto terlebih dahulu.',
-    };
-  }
-
-  const existingDelivery = db
+  const delivery = db
     .select()
     .from(deliveries)
     .where(eq(deliveries.id, request.deliveryId))
     .get();
-
-  if (!existingDelivery) {
-    return {
-      success: false,
-      error: 'Data pengiriman Surat Jalan tidak ditemukan.',
-    };
+  if (!delivery) {
+    return fail('Data pengiriman Surat Jalan tidak ditemukan.');
+  }
+  if (delivery.kitchenId !== request.kitchenId) {
+    return fail('Pengiriman ini ditujukan ke Dapur SPPG lain.');
+  }
+  if (extractQrToken(request.qrToken) !== delivery.qrToken) {
+    return fail('Token QR tidak cocok. Yuk pindai QR pada Surat Jalan yang dibawa pengemudi.');
   }
 
-  if (!canTransitionDeliveryStatus(existingDelivery.status, 'VERIFIED')) {
-    return {
-      success: false,
-      error: `Pengiriman berstatus ${existingDelivery.status} tidak dapat diverifikasi ulang karena sudah bersifat permanen.`,
-    };
+  const isRejection = request.decision === 'REJECT';
+  const nextStatus: DeliveryStatus = isRejection ? 'REJECTED' : 'VERIFIED';
+  if (!canTransitionDeliveryStatus(delivery.status, nextStatus)) {
+    return fail(
+      `Pengiriman berstatus ${delivery.status} tidak dapat diperiksa ulang karena sudah bersifat permanen.`,
+    );
   }
 
-  const checklistValidation = validateInspectionChecklist(request.inspectionItems);
-  if (!checklistValidation.success) {
-    return checklistValidation;
+  const receiverName = String(request.receiverName ?? '').trim();
+  if (receiverName.length < 3) {
+    return fail('Masukkan nama lengkap & jabatan petugas penerima di Dapur SPPG.');
   }
 
-  const storedPhoto = compressAndStorePodPhoto(existingDelivery.id, photoData);
-  const customNote =
-    typeof request.signOffNote === 'string' ? request.signOffNote.trim() : '';
-  const combinedSignOffNote = customNote
-    ? `${customNote} (${checklistValidation.generatedNote})`
-    : checklistValidation.generatedNote;
-
-  const runVerifyTx = db.$client.transaction(() => {
-    db.insert(proofOfDelivery)
-      .values({
-        deliveryId: existingDelivery.id,
-        receiverName,
-        verifiedAt: new Date(),
-        signOffNote: combinedSignOffNote,
-        photoPath: storedPhoto.photoPath,
-      })
-      .run();
-
-    db.update(deliveries)
-      .set({
-        status: 'VERIFIED',
-        updatedAt: new Date(),
-      })
-      .where(eq(deliveries.id, existingDelivery.id))
-      .run();
-  });
-
-  runVerifyTx();
-
-  const updatedPass = await getDeliveryPassById(db, existingDelivery.id);
-  if (!updatedPass) {
-    return {
-      success: false,
-      error: 'Gagal memuat tanda terima pengiriman terverifikasi.',
-    };
+  const note = String(request.signOffNote ?? '').trim();
+  if (isRejection && note.length < MIN_REJECTION_REASON_LENGTH) {
+    return fail('Tuliskan alasan penolakan minimal 10 karakter agar koperasi bisa memperbaiki.');
   }
 
-  return {
-    success: true,
-    delivery: updatedPass,
-  };
+  const passBefore = await getDeliveryPassById(db, delivery.id);
+  const inspectedById = new Map(
+    (request.inspectionItems ?? []).map((item) => [item.itemId, item]),
+  );
+  const checklistItems = (passBefore?.items ?? []).map((item) => ({
+    itemId: item.id,
+    commodityName: item.commodityName,
+    unit: item.unit,
+    dispatchedQuantity: item.quantity,
+    receivedQuantity: Number(inspectedById.get(item.id)?.receivedQuantity ?? Number.NaN),
+    checked: inspectedById.get(item.id)?.checked === true,
+  }));
+
+  let signOffNote = note;
+  if (!isRejection) {
+    const checklist = validateInspectionChecklist(checklistItems);
+    if (!checklist.success) {
+      return checklist;
+    }
+    signOffNote = note ? `${note} (${checklist.generatedNote})` : checklist.generatedNote;
+  }
+
+  const photoData = String(request.photoData ?? '').trim();
+  if (!photoData) {
+    return fail(
+      'Foto bukti komoditas belum dilampirkan. Yuk ambil atau unggah foto terlebih dahulu.',
+    );
+  }
+  let photoPath: string;
+  try {
+    photoPath = storage.save('pod', decodePhotoDataUrl(photoData));
+  } catch (error) {
+    if (error instanceof PhotoValidationError) {
+      return fail(error.message);
+    }
+    throw error;
+  }
+
+  const recorded = db.$client
+    .transaction(() => {
+      // Re-check inside the write lock so two devices cannot sign the same delivery.
+      const current = db
+        .select({ status: deliveries.status })
+        .from(deliveries)
+        .where(eq(deliveries.id, delivery.id))
+        .get();
+      if (!current || !canTransitionDeliveryStatus(current.status, nextStatus)) {
+        return false;
+      }
+
+      // Items are locked by a trigger once the delivery is final, so write them first.
+      for (const item of checklistItems) {
+        db.update(deliveryItems)
+          .set({ receivedQuantity: isRejection ? 0 : item.receivedQuantity })
+          .where(eq(deliveryItems.id, item.itemId))
+          .run();
+      }
+      db.insert(proofOfDelivery)
+        .values({ deliveryId: delivery.id, receiverName, verifiedAt: new Date(), signOffNote, photoPath })
+        .run();
+      db.update(deliveries)
+        .set({ status: nextStatus, updatedAt: new Date() })
+        .where(eq(deliveries.id, delivery.id))
+        .run();
+
+      appendAuditEvent(db, {
+        action: isRejection ? 'DELIVERY_REJECTED' : 'DELIVERY_VERIFIED',
+        entityType: 'delivery',
+        entityId: delivery.id,
+        actorRole: request.role,
+        payload: {
+          cooperativeId: delivery.cooperativeId,
+          kitchenId: delivery.kitchenId,
+          photoPath,
+          recordDigest: digestDeliveryRecord(db, delivery.id),
+        },
+      });
+      return true;
+    })
+    .immediate();
+
+  if (!recorded) {
+    return fail('Pengiriman ini baru saja disahkan dari perangkat lain.');
+  }
+
+  const updatedPass = await getDeliveryPassById(db, delivery.id);
+  return updatedPass
+    ? { success: true, delivery: updatedPass }
+    : fail('Gagal memuat tanda terima pengiriman.');
 }
 
 /**
  * Looks up a delivery dispatch by its QR token (or verification URL containing the token)
- * so the SPPG receiving team can inspect its items.
+ * so the SPPG receiving team can inspect its items. When `kitchenId` is given,
+ * deliveries addressed to another kitchen are refused.
  */
 export async function lookupDeliveryByQrToken(
   db: AppDatabase,
   rawInput: string,
+  kitchenId?: number,
 ): Promise<DeliveryLookupResult> {
   const token = extractQrToken(rawInput);
   if (!token) {
@@ -376,6 +264,13 @@ export async function lookupDeliveryByQrToken(
     };
   }
 
+  if (kitchenId !== undefined && pass.kitchenId !== kitchenId) {
+    return {
+      success: false,
+      error: `Surat Jalan ini ditujukan ke ${pass.kitchenName}, bukan dapur Anda.`,
+    };
+  }
+
   return {
     success: true,
     delivery: pass,
@@ -383,32 +278,30 @@ export async function lookupDeliveryByQrToken(
 }
 
 /**
- * Lists deliveries headed to an SPPG central kitchen, prioritizing active `DISPATCHED`
- * shipments followed by recently `VERIFIED` deliveries.
+ * Lists deliveries headed to an SPPG kitchen, `DISPATCHED` first. QR tokens are
+ * left out on purpose: staff must get them from the driver's Surat Jalan.
  */
 export async function listKitchenDeliveries(
   db: AppDatabase,
-  kitchenId: number = 1,
+  kitchenId: number,
 ): Promise<DeliveryPassView[]> {
   const rows = db
     .select({ id: deliveries.id })
     .from(deliveries)
-    .where(eq(deliveries.kitchenId, kitchenId))
+    .where(and(eq(deliveries.kitchenId, kitchenId), ne(deliveries.status, 'DRAFT')))
     .orderBy(desc(deliveries.id))
+    .limit(KITCHEN_QUEUE_LIMIT)
     .all();
 
   const passes: DeliveryPassView[] = [];
   for (const row of rows) {
     const pass = await getDeliveryPassById(db, row.id);
-    if (pass && pass.status !== 'DRAFT') {
-      passes.push(pass);
+    if (pass) {
+      passes.push({ ...pass, qrToken: '', qrCodeDataUrl: '' });
     }
   }
 
-  // Prioritize DISPATCHED deliveries at the top of the receiving queue
-  return passes.sort((a, b) => {
-    if (a.status === 'DISPATCHED' && b.status !== 'DISPATCHED') return -1;
-    if (a.status !== 'DISPATCHED' && b.status === 'DISPATCHED') return 1;
-    return b.id - a.id;
-  });
+  return passes.sort(
+    (a, b) => Number(b.status === 'DISPATCHED') - Number(a.status === 'DISPATCHED') || b.id - a.id,
+  );
 }

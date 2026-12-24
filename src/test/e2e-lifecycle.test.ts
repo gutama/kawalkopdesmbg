@@ -15,7 +15,9 @@ import {
   submitCommunityReport,
   triageCommunityReport,
 } from '@/lib/whistleblower';
+import { verifyAuditChain } from '@/lib/audit';
 import { createTestDatabase } from './helpers/db';
+import { TEST_PHOTO } from './helpers/photo';
 
 describe('End-to-End Kopdes-MBG Lifecycle: Procurement -> QR Dispatch -> SPPG PoD -> Public Dashboard', () => {
   it('completes the full multi-role workflow and reflects verified deliveries on the public dashboard', async () => {
@@ -82,15 +84,15 @@ describe('End-to-End Kopdes-MBG Lifecycle: Procurement -> QR Dispatch -> SPPG Po
     // 5. SPPG Kitchen Staff inspects items, attaches compressed PoD photo, and signs off
     const verifyResult = await completeDeliveryVerification(db, {
       role: 'SPPG_STAFF',
+      kitchenId: 1,
       deliveryId: createdPass.id,
+      qrToken: createdPass.qrToken,
+      decision: 'ACCEPT',
       receiverName: 'Ibu Siti Aminah (Kepala Dapur SPPG Subang)',
       signOffNote: 'Seluruh beras dan telur diterima segar, timbangan pas.',
-      photoData: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wCEAAkGBx==',
+      photoData: TEST_PHOTO,
       inspectionItems: createdPass.items.map((item) => ({
         itemId: item.id,
-        commodityName: item.commodityName,
-        unit: item.unit,
-        dispatchedQuantity: item.quantity,
         receivedQuantity: item.quantity,
         checked: true,
       })),
@@ -125,6 +127,9 @@ describe('End-to-End Kopdes-MBG Lifecycle: Procurement -> QR Dispatch -> SPPG Po
       'Ibu Siti Aminah',
     );
 
+    // 8. Procurement, dispatch and verification are all in the audit log
+    expect(verifyAuditChain(db)).toMatchObject({ valid: true, eventCount: 3 });
+
     db.$client.close();
   });
 
@@ -149,7 +154,7 @@ describe('End-to-End Kopdes-MBG Lifecycle: Procurement -> QR Dispatch -> SPPG Po
       title: 'Ditemukan kemasan tahu pecah saat pengiriman pagi ke SPPG',
       description:
         'Sebanyak 2 peti tahu putih bergeser selama perjalanan sehingga kemasan airnya bocor.',
-      photoData: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wCEAAkGBx==',
+      photoData: TEST_PHOTO,
     });
 
     expect(submitResult.success).toBe(true);
@@ -180,6 +185,7 @@ describe('End-to-End Kopdes-MBG Lifecycle: Procurement -> QR Dispatch -> SPPG Po
     // 4. KOPERASI_ADMIN transitions the report to DITINDAKLANJUTI
     const inProgressTriage = triageCommunityReport(db, {
       role: 'KOPERASI_ADMIN',
+      actorCooperativeId: 1,
       reportId: createdReportId,
       newStatus: 'DITINDAKLANJUTI',
       responseNote:
@@ -193,6 +199,7 @@ describe('End-to-End Kopdes-MBG Lifecycle: Procurement -> QR Dispatch -> SPPG Po
     // 5. SPPG_STAFF verifies replacement and resolves report to SELESAI
     const resolvedTriage = triageCommunityReport(db, {
       role: 'SPPG_STAFF',
+      actorKitchenId: 1,
       reportId: createdReportId,
       newStatus: 'SELESAI',
       responseNote:

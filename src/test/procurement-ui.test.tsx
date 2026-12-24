@@ -4,6 +4,8 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createTestDatabase } from './helpers/db';
 import { seedDatabase } from '@/db/seed';
 import type { AppDatabase } from '@/db/client';
+import { todayInJakarta } from '@/lib/dates';
+import { offerSupply } from '@/lib/farmer';
 import {
   getCooperativeProcurementWorkspace,
   recordFarmerProcurement,
@@ -160,26 +162,32 @@ describe('Procurement Service & UI Components', () => {
   });
 
   describe('ProcurementWorkspace Component', () => {
-    it('prompts non-KOPERASI_ADMIN users to switch to Pengurus Koperasi role', () => {
-      const workspace = getCooperativeProcurementWorkspace(db, 1);
+    it('fills the form from a farmer offer and closes the offer once bought', async () => {
+      offerSupply(db, {
+        role: 'FARMER',
+        farmerId: 2,
+        commodityId: 4,
+        quantity: 75,
+        availableDate: todayInJakarta(),
+      });
 
       render(
-        <SessionProvider initialRole="PUBLIC_OBSERVER">
-          <ProcurementWorkspace initialWorkspace={workspace} />
+        <SessionProvider initialRole="KOPERASI_ADMIN">
+          <ProcurementWorkspace
+            initialWorkspace={getCooperativeProcurementWorkspace(db, 1)}
+            onSubmitProcurement={async (input) => recordFarmerProcurement(db, input)}
+          />
         </SessionProvider>,
       );
 
-      expect(
-        screen.getByText(/Aktifkan Peran Pengurus Koperasi untuk Mencatat Pengadaan/i),
-      ).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /Isi ke Formulir/i }));
+      expect(screen.getByLabelText(/Jumlah Pasokan/i)).toHaveValue(75);
+      expect(screen.getByLabelText(/Petani Lokal Pemasok/i)).toHaveValue('2');
 
-      fireEvent.click(
-        screen.getByRole('button', { name: /Beralih ke Peran Pengurus Koperasi/i }),
-      );
-
-      expect(
-        screen.getByRole('heading', { name: /Catat Serapan Hasil Petani Lokal/i }),
-      ).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /Simpan Catatan Pengadaan/i }));
+      expect(await screen.findByText(/berhasil dicatat/i)).toBeInTheDocument();
+      expect(screen.queryByText(/Tawaran Panen dari Petani/i)).not.toBeInTheDocument();
+      expect(getCooperativeProcurementWorkspace(db, 1).openOffers).toHaveLength(0);
     });
 
     it('allows KOPERASI_ADMIN to record a new procurement entry and updates the ledger', async () => {

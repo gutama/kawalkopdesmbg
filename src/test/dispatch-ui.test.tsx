@@ -6,9 +6,10 @@ import { seedDatabase } from '@/db/seed';
 import type { AppDatabase } from '@/db/client';
 import {
   createDeliveryDispatch,
+  dispatchProcurementPool,
   getCooperativeDispatches,
 } from '@/lib/dispatch';
-import { getCooperativeProcurementWorkspace } from '@/lib/procurement-service';
+import { getCooperativeProcurementWorkspace, recordFarmerProcurement } from '@/lib/procurement-service';
 import { DeliveryPassCard } from '@/components/delivery-pass-card';
 import { DispatchOrderBuilder } from '@/components/dispatch-order-builder';
 import { SessionProvider } from '@/components/session-provider';
@@ -65,6 +66,8 @@ describe('Delivery Dispatch Order Form & Surat Jalan Digital QR Pass UI', () => 
             farmers={workspace.farmers}
             commodities={workspace.commodities}
             initialDispatches={initialDispatches}
+            today="2026-12-24"
+            onDispatchPool={async (req) => dispatchProcurementPool(db, req)}
             onCreateDispatch={async (req) => createDeliveryDispatch(db, req)}
           />
         </SessionProvider>,
@@ -77,6 +80,8 @@ describe('Delivery Dispatch Order Form & Surat Jalan Digital QR Pass UI', () => 
       // Add a second line item using the item picker button
       fireEvent.click(screen.getByRole('button', { name: /Tambah Baris Komoditas/i }));
       expect(screen.getAllByLabelText(/Pilih Komoditas/i)).toHaveLength(2);
+
+      fireEvent.change(screen.getAllByLabelText(/Kuantitas/i)[0], { target: { value: '100' } });
 
       // Update second item commodity, farmer, quantity, and price, then add & remove a 3rd row
       fireEvent.change(screen.getByLabelText(/Pilih Komoditas #2/i), {
@@ -110,6 +115,39 @@ describe('Delivery Dispatch Order Form & Surat Jalan Digital QR Pass UI', () => 
 
       // Verify newly created QR token is displayed on the active Surat Jalan Digital card
       expect(screen.getAllByText(/mbg_coop1_/i).length).toBeGreaterThanOrEqual(2);
+    });
+
+    it('sends the recorded procurement pool without retyping it', async () => {
+      recordFarmerProcurement(db, {
+        role: 'KOPERASI_ADMIN',
+        cooperativeId: 1,
+        farmerId: 1,
+        commodityId: 1,
+        quantity: 120,
+        unitPrice: 13500,
+      });
+      const workspace = getCooperativeProcurementWorkspace(db, 1);
+
+      render(
+        <SessionProvider initialRole="KOPERASI_ADMIN">
+          <DispatchOrderBuilder
+            cooperative={workspace.cooperative}
+            kitchens={workspace.kitchens}
+            farmers={workspace.farmers}
+            commodities={workspace.commodities}
+            initialDispatches={await getCooperativeDispatches(db, 1)}
+            today="2026-12-24"
+            onCreateDispatch={async (req) => createDeliveryDispatch(db, req)}
+            onDispatchPool={async (req) => dispatchProcurementPool(db, req)}
+          />
+        </SessionProvider>,
+      );
+
+      expect(screen.getByText(/Beras Medium 120 kg/i)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: /Kirim Stok Ini/i }));
+
+      expect(await screen.findByText(/berhasil diterbitkan/i)).toBeInTheDocument();
+      expect(screen.queryByText(/Stok pengadaan siap kirim/i)).not.toBeInTheDocument();
     });
   });
 });

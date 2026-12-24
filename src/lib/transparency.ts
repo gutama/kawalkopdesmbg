@@ -12,16 +12,23 @@ import {
   type DeliveryStatus,
 } from '@/db/schema';
 import {
+  calculateLineTotal,
   evaluateFairPrice,
   type FairPriceEvaluation,
   type FairPriceStatus,
 } from '@/lib/procurement';
 
+/** Delivery statuses shown to the public; internal `DRAFT` pools are not. */
+export type PublicDeliveryStatus = Exclude<DeliveryStatus, 'DRAFT'>;
+
 /** Filter parameters for slicing the Public Transparency Dashboard dataset. */
 export interface PublicTransparencyFilter {
   readonly cooperativeId?: number | null;
   readonly kitchenId?: number | null;
-  readonly status?: 'ALL' | 'VERIFIED' | 'DISPATCHED';
+  readonly status?: 'ALL' | PublicDeliveryStatus;
+  /** Inclusive scheduled-date bounds (YYYY-MM-DD). */
+  readonly dateFrom?: string;
+  readonly dateTo?: string;
   readonly searchQuery?: string;
 }
 
@@ -47,9 +54,9 @@ export interface PublicKitchenOption {
 
 /** Top-level aggregated KPI metrics displayed on the Public Transparency Dashboard. */
 export interface PublicKpiMetrics {
-  /** Total Rupiah value across all public (VERIFIED + DISPATCHED) deliveries. */
+  /** Total Rupiah value of verified and in-transit deliveries (rejected ones excluded). */
   readonly totalFundsChanneledIdr: number;
-  /** Total Rupiah value confirmed via SPPG Proof-of-Delivery sign-off. */
+  /** Rupiah value of the goods SPPG kitchens confirmed receiving. */
   readonly verifiedFundsChanneledIdr: number;
   /** Total Rupiah value currently in transit (DISPATCHED). */
   readonly inTransitFundsIdr: number;
@@ -65,10 +72,12 @@ export interface PublicKpiMetrics {
   readonly supportedKitchensCount: number;
   /** Combined daily meal capacity of active SPPG kitchens in the view. */
   readonly totalDailyMealCapacity: number;
-  /** Total public deliveries (VERIFIED + DISPATCHED). */
+  /** Total public deliveries in any status. */
   readonly totalDeliveriesCount: number;
   /** Total deliveries with completed two-way QR & photo Proof of Delivery. */
   readonly verifiedDeliveriesCount: number;
+  /** Deliveries refused by the receiving kitchen. */
+  readonly rejectedDeliveriesCount: number;
   /** Percentage of public deliveries that are VERIFIED (0–100). */
   readonly verificationRatePercent: number;
   /** Percentage of line items meeting or exceeding farmer fair-price benchmarks (0–100). */
@@ -97,8 +106,11 @@ export interface PublicDeliveryLineItem {
   readonly commodityName: string;
   readonly unit: Commodity['unit'];
   readonly quantity: number;
+  /** Quantity the kitchen accepted, or null before inspection. */
+  readonly receivedQuantity: number | null;
   readonly unitPrice: number;
   readonly benchmarkPrice: number;
+  /** Value of the accepted quantity once inspected, else of the dispatched quantity. */
   readonly totalValue: number;
   readonly farmerId: number | null;
   /** Privacy-safe attribution label (e.g. "Pak Asep S. (Desa Cibogo)"). */
@@ -118,9 +130,8 @@ export interface PublicProofOfDeliveryView {
 /** Public delivery record with obscured personal contact details. */
 export interface PublicDeliveryRecord {
   readonly id: number;
-  readonly qrToken: string;
   readonly scheduledDate: string;
-  readonly status: 'VERIFIED' | 'DISPATCHED';
+  readonly status: PublicDeliveryStatus;
   readonly dispatchedAtIso: string | null;
   readonly cooperativeId: number;
   readonly cooperativeName: string;
@@ -194,6 +205,7 @@ export function buildTransparencyAggregations(
   let totalProduceVolume = 0;
   let totalWeightKg = 0;
   let verifiedDeliveriesCount = 0;
+  let rejectedDeliveriesCount = 0;
 
   const activeCoopIds = new Set<number>();
   const activeKitchenIds = new Set<number>();
@@ -218,6 +230,10 @@ export function buildTransparencyAggregations(
   >();
 
   for (const delivery of deliveriesList) {
+    if (delivery.status === 'REJECTED') {
+      rejectedDeliveriesCount += 1;
+      continue;
+    }
     totalFundsChanneledIdr += delivery.totalValueIdr;
     totalProduceVolume += delivery.totalQuantity;
     activeCoopIds.add(delivery.cooperativeId);
@@ -231,12 +247,13 @@ export function buildTransparencyAggregations(
     }
 
     for (const item of delivery.items) {
+      const quantity = item.receivedQuantity ?? item.quantity;
       totalLineItemsCount += 1;
       if (item.farmerId !== null) {
         activeFarmerIds.add(item.farmerId);
       }
       if (item.unit === 'kg') {
-        totalWeightKg += item.quantity;
+        totalWeightKg += quantity;
       }
 
       const isFair =
@@ -248,10 +265,10 @@ export function buildTransparencyAggregations(
       const existing = commodityMap.get(item.commodityId);
       if (existing) {
         existing.totalQuantity =
-          Math.round((existing.totalQuantity + item.quantity) * 100) / 100;
+          Math.round((existing.totalQuantity + quantity) * 100) / 100;
         if (delivery.status === 'VERIFIED') {
           existing.verifiedQuantity =
-            Math.round((existing.verifiedQuantity + item.quantity) * 100) / 100;
+            Math.round((existing.verifiedQuantity + quantity) * 100) / 100;
         }
         existing.totalValueIdr += item.totalValue;
         existing.transactionCount += 1;
@@ -264,9 +281,9 @@ export function buildTransparencyAggregations(
           commodityName: item.commodityName,
           unit: item.unit,
           benchmarkPrice: item.benchmarkPrice,
-          totalQuantity: Math.round(item.quantity * 100) / 100,
+          totalQuantity: Math.round(quantity * 100) / 100,
           verifiedQuantity:
-            delivery.status === 'VERIFIED' ? Math.round(item.quantity * 100) / 100 : 0,
+            delivery.status === 'VERIFIED' ? Math.round(quantity * 100) / 100 : 0,
           totalValueIdr: item.totalValue,
           transactionCount: 1,
           fairCount: isFair ? 1 : 0,
@@ -339,6 +356,7 @@ export function buildTransparencyAggregations(
       totalDailyMealCapacity,
       totalDeliveriesCount,
       verifiedDeliveriesCount,
+      rejectedDeliveriesCount,
       verificationRatePercent,
       overallFairPriceCompliancePercent,
     },
@@ -381,6 +399,12 @@ export function filterPublicTransparencySnapshot(
     if (statusFilter !== null && delivery.status !== statusFilter) {
       return false;
     }
+    if (filter.dateFrom && delivery.scheduledDate < filter.dateFrom) {
+      return false;
+    }
+    if (filter.dateTo && delivery.scheduledDate > filter.dateTo) {
+      return false;
+    }
     if (query.length > 0) {
       const searchableText = [
         delivery.cooperativeName,
@@ -389,7 +413,6 @@ export function filterPublicTransparencySnapshot(
         delivery.kitchenName,
         delivery.kitchenRegency,
         delivery.scheduledDate,
-        delivery.qrToken,
         delivery.proofOfDelivery?.receiverName ?? '',
         delivery.proofOfDelivery?.signOffNote ?? '',
         ...delivery.items.map((i) => `${i.commodityName} ${i.farmerLabel}`),
@@ -430,9 +453,8 @@ export function filterPublicTransparencySnapshot(
 
 /**
  * Queries SQLite via Drizzle ORM to build the complete Public Transparency Dashboard
- * snapshot. Only `VERIFIED` and `DISPATCHED` deliveries are included in public audit
- * views (`DRAFT` internal working pools are excluded), and personal contact phone
- * numbers are stripped at the projection layer.
+ * snapshot. `DRAFT` internal working pools are excluded, and phone numbers and QR
+ * tokens are left out at the projection layer.
  */
 export function getPublicTransparencySnapshot(
   db: AppDatabase,
@@ -465,7 +487,7 @@ export function getPublicTransparencySnapshot(
   const coopMap = new Map(coopRows.map((c) => [c.id, c]));
   const kitchenMap = new Map(kitchenRows.map((k) => [k.id, k]));
 
-  const publicStatuses: DeliveryStatus[] = ['VERIFIED', 'DISPATCHED'];
+  const publicStatuses: PublicDeliveryStatus[] = ['VERIFIED', 'DISPATCHED', 'REJECTED'];
   const deliveryRows = db
     .select()
     .from(deliveries)
@@ -485,6 +507,7 @@ export function getPublicTransparencySnapshot(
       farmerName: farmers.name,
       farmerVillage: farmers.village,
       quantity: deliveryItems.quantity,
+      receivedQuantity: deliveryItems.receivedQuantity,
       unitPrice: deliveryItems.unitPrice,
       totalValue: deliveryItems.totalValue,
     })
@@ -506,7 +529,7 @@ export function getPublicTransparencySnapshot(
   const publicDeliveries: PublicDeliveryRecord[] = [];
 
   for (const delivery of deliveryRows) {
-    if (delivery.status !== 'VERIFIED' && delivery.status !== 'DISPATCHED') {
+    if (delivery.status === 'DRAFT') {
       continue;
     }
 
@@ -525,9 +548,13 @@ export function getPublicTransparencySnapshot(
         commodityName: item.commodityName,
         unit: item.unit,
         quantity: item.quantity,
+        receivedQuantity: item.receivedQuantity,
         unitPrice: item.unitPrice,
         benchmarkPrice: item.benchmarkPrice,
-        totalValue: item.totalValue,
+        totalValue:
+          item.receivedQuantity === null
+            ? item.totalValue
+            : calculateLineTotal(item.receivedQuantity, item.unitPrice),
         farmerId: item.farmerId,
         farmerLabel: formatPublicFarmerAttribution(
           item.farmerName,
@@ -542,7 +569,7 @@ export function getPublicTransparencySnapshot(
     const totalValueIdr = lineItems.reduce((sum, item) => sum + item.totalValue, 0);
     const totalQuantity =
       Math.round(
-        lineItems.reduce((sum, item) => sum + item.quantity, 0) * 100,
+        lineItems.reduce((sum, item) => sum + (item.receivedQuantity ?? item.quantity), 0) * 100,
       ) / 100;
 
     const pod = podByDeliveryId.get(delivery.id);
@@ -560,7 +587,6 @@ export function getPublicTransparencySnapshot(
 
     publicDeliveries.push({
       id: delivery.id,
-      qrToken: delivery.qrToken,
       scheduledDate: delivery.scheduledDate,
       status: delivery.status,
       dispatchedAtIso:
@@ -603,259 +629,3 @@ export function getPublicTransparencySnapshot(
 
   return filterPublicTransparencySnapshot(fullSnapshot, filter);
 }
-
-const DEFAULT_SEED_COOPERATIVES: readonly PublicCooperativeOption[] = [
-  {
-    id: 1,
-    name: 'Koperasi Desa Merah Putih Cibogo',
-    village: 'Desa Cibogo',
-    district: 'Kecamatan Cibogo',
-    regency: 'Kabupaten Subang',
-    province: 'Jawa Barat',
-  },
-  {
-    id: 2,
-    name: 'BUMDes Maju Bersama Sokaraja',
-    village: 'Desa Sokaraja Tengah',
-    district: 'Kecamatan Sokaraja',
-    regency: 'Kabupaten Banyumas',
-    province: 'Jawa Tengah',
-  },
-];
-
-const DEFAULT_SEED_KITCHENS: readonly PublicKitchenOption[] = [
-  {
-    id: 1,
-    name: 'SPPG Dapur Gizi Subang Kota',
-    regency: 'Kabupaten Subang',
-    province: 'Jawa Barat',
-    dailyCapacity: 3200,
-    serviceArea: 'Kecamatan Subang & Kecamatan Cibogo',
-  },
-  {
-    id: 2,
-    name: 'SPPG Satuan Gizi Purwokerto Timur',
-    regency: 'Kabupaten Banyumas',
-    province: 'Jawa Tengah',
-    dailyCapacity: 3800,
-    serviceArea: 'Kecamatan Sokaraja & Purwokerto Timur',
-  },
-];
-
-const DEFAULT_SEED_DELIVERIES: readonly PublicDeliveryRecord[] = [
-  {
-    id: 3,
-    qrToken: 'mbg_sbg_20261016_dispatch_9c8b7a6f5e4d3c2b1a0f9e',
-    scheduledDate: '2026-10-16',
-    status: 'DISPATCHED',
-    dispatchedAtIso: '2026-10-15T23:30:00.000Z',
-    cooperativeId: 1,
-    cooperativeName: 'Koperasi Desa Merah Putih Cibogo',
-    cooperativeVillage: 'Desa Cibogo',
-    cooperativeDistrict: 'Kecamatan Cibogo',
-    cooperativeRegency: 'Kabupaten Subang',
-    cooperativeProvince: 'Jawa Barat',
-    kitchenId: 1,
-    kitchenName: 'SPPG Dapur Gizi Subang Kota',
-    kitchenRegency: 'Kabupaten Subang',
-    kitchenProvince: 'Jawa Barat',
-    kitchenDailyCapacity: 3200,
-    kitchenServiceArea: 'Kecamatan Subang & Kecamatan Cibogo',
-    totalValueIdr: 5580000,
-    totalQuantity: 280,
-    itemsCount: 2,
-    items: [
-      {
-        id: 7,
-        commodityId: 1,
-        commodityName: 'Beras Medium',
-        unit: 'kg',
-        quantity: 200,
-        unitPrice: 13500,
-        benchmarkPrice: 13500,
-        totalValue: 2700000,
-        farmerId: 1,
-        farmerLabel: 'Pak Asep S. (Desa Cibogo)',
-        fairPriceStatus: 'FAIR',
-        fairPriceLabel: 'Harga Wajar Sesuai Acuan',
-      },
-      {
-        id: 8,
-        commodityId: 3,
-        commodityName: 'Daging Ayam Ras',
-        unit: 'kg',
-        quantity: 80,
-        unitPrice: 36000,
-        benchmarkPrice: 36000,
-        totalValue: 2880000,
-        farmerId: 2,
-        farmerLabel: 'Ibu Ida F. (Desa Padaasih)',
-        fairPriceStatus: 'FAIR',
-        fairPriceLabel: 'Harga Wajar Sesuai Acuan',
-      },
-    ],
-    proofOfDelivery: null,
-  },
-  {
-    id: 2,
-    qrToken: 'mbg_bms_20261015_verified_1a2b3c4d5e6f7a8b9c0d1e',
-    scheduledDate: '2026-10-15',
-    status: 'VERIFIED',
-    dispatchedAtIso: '2026-10-14T23:00:00.000Z',
-    cooperativeId: 2,
-    cooperativeName: 'BUMDes Maju Bersama Sokaraja',
-    cooperativeVillage: 'Desa Sokaraja Tengah',
-    cooperativeDistrict: 'Kecamatan Sokaraja',
-    cooperativeRegency: 'Kabupaten Banyumas',
-    cooperativeProvince: 'Jawa Tengah',
-    kitchenId: 2,
-    kitchenName: 'SPPG Satuan Gizi Purwokerto Timur',
-    kitchenRegency: 'Kabupaten Banyumas',
-    kitchenProvince: 'Jawa Tengah',
-    kitchenDailyCapacity: 3800,
-    kitchenServiceArea: 'Kecamatan Sokaraja & Purwokerto Timur',
-    totalValueIdr: 10731000,
-    totalQuantity: 570,
-    itemsCount: 3,
-    items: [
-      {
-        id: 4,
-        commodityId: 1,
-        commodityName: 'Beras Medium',
-        unit: 'kg',
-        quantity: 300,
-        unitPrice: 13500,
-        benchmarkPrice: 13500,
-        totalValue: 4050000,
-        farmerId: 3,
-        farmerLabel: 'Pak Slamet R. (Desa Sokaraja Tengah)',
-        fairPriceStatus: 'FAIR',
-        fairPriceLabel: 'Harga Wajar Sesuai Acuan',
-      },
-      {
-        id: 5,
-        commodityId: 3,
-        commodityName: 'Daging Ayam Ras',
-        unit: 'kg',
-        quantity: 120,
-        unitPrice: 35800,
-        benchmarkPrice: 36000,
-        totalValue: 4296000,
-        farmerId: 4,
-        farmerLabel: 'Ibu Ratna N. (Desa Kalikidang)',
-        fairPriceStatus: 'FAIR',
-        fairPriceLabel: 'Harga Wajar Sesuai Acuan',
-      },
-      {
-        id: 6,
-        commodityId: 5,
-        commodityName: 'Susu Sapi Pasteurisasi',
-        unit: 'liter',
-        quantity: 150,
-        unitPrice: 15900,
-        benchmarkPrice: 16000,
-        totalValue: 2385000,
-        farmerId: 4,
-        farmerLabel: 'Ibu Ratna N. (Desa Kalikidang)',
-        fairPriceStatus: 'FAIR',
-        fairPriceLabel: 'Harga Wajar Sesuai Acuan',
-      },
-    ],
-    proofOfDelivery: {
-      receiverName: 'Pak Hendra Wijaya (Koordinator SPPG Purwokerto)',
-      verifiedAtIso: '2026-10-15T00:45:00.000Z',
-      signOffNote: 'Semua komoditas lengkap, suhu susu terjaga baik.',
-      photoPath: '/uploads/pod/demo-banyumas-20261015.jpg',
-    },
-  },
-  {
-    id: 1,
-    qrToken: 'mbg_sbg_20261014_verified_8f9a2b3c4d5e6f7a8b9c0d',
-    scheduledDate: '2026-10-14',
-    status: 'VERIFIED',
-    dispatchedAtIso: '2026-10-13T23:15:00.000Z',
-    cooperativeId: 1,
-    cooperativeName: 'Koperasi Desa Merah Putih Cibogo',
-    cooperativeVillage: 'Desa Cibogo',
-    cooperativeDistrict: 'Kecamatan Cibogo',
-    cooperativeRegency: 'Kabupaten Subang',
-    cooperativeProvince: 'Jawa Barat',
-    kitchenId: 1,
-    kitchenName: 'SPPG Dapur Gizi Subang Kota',
-    kitchenRegency: 'Kabupaten Subang',
-    kitchenProvince: 'Jawa Barat',
-    kitchenDailyCapacity: 3200,
-    kitchenServiceArea: 'Kecamatan Subang & Kecamatan Cibogo',
-    totalValueIdr: 6482000,
-    totalQuantity: 520,
-    itemsCount: 3,
-    items: [
-      {
-        id: 1,
-        commodityId: 1,
-        commodityName: 'Beras Medium',
-        unit: 'kg',
-        quantity: 250,
-        unitPrice: 13400,
-        benchmarkPrice: 13500,
-        totalValue: 3350000,
-        farmerId: 1,
-        farmerLabel: 'Pak Asep S. (Desa Cibogo)',
-        fairPriceStatus: 'FAIR',
-        fairPriceLabel: 'Harga Wajar Sesuai Acuan',
-      },
-      {
-        id: 2,
-        commodityId: 2,
-        commodityName: 'Telur Ayam Ras',
-        unit: 'kg',
-        quantity: 90,
-        unitPrice: 27800,
-        benchmarkPrice: 28000,
-        totalValue: 2502000,
-        farmerId: 2,
-        farmerLabel: 'Ibu Ida F. (Desa Padaasih)',
-        fairPriceStatus: 'FAIR',
-        fairPriceLabel: 'Harga Wajar Sesuai Acuan',
-      },
-      {
-        id: 3,
-        commodityId: 4,
-        commodityName: 'Sayur Bayam Segar',
-        unit: 'ikat',
-        quantity: 180,
-        unitPrice: 3500,
-        benchmarkPrice: 3500,
-        totalValue: 630000,
-        farmerId: 1,
-        farmerLabel: 'Pak Asep S. (Desa Cibogo)',
-        fairPriceStatus: 'FAIR',
-        fairPriceLabel: 'Harga Wajar Sesuai Acuan',
-      },
-    ],
-    proofOfDelivery: {
-      receiverName: 'Ibu Siti Aminah (Kepala Dapur SPPG Subang)',
-      verifiedAtIso: '2026-10-14T01:05:00.000Z',
-      signOffNote: 'Beras, telur, dan bayam diterima segar sesuai timbangan.',
-      photoPath: '/uploads/pod/demo-subang-20261014.jpg',
-    },
-  },
-];
-
-const defaultSeedAggs = buildTransparencyAggregations(
-  DEFAULT_SEED_DELIVERIES,
-  DEFAULT_SEED_COOPERATIVES,
-  DEFAULT_SEED_KITCHENS,
-);
-
-/**
- * Deterministic initial snapshot matching the default seeded Subang & Banyumas
- * Kopdes-MBG dataset for zero-latency initial rendering.
- */
-export const DEFAULT_PUBLIC_TRANSPARENCY_SNAPSHOT: PublicTransparencySnapshot = {
-  kpis: defaultSeedAggs.kpis,
-  commodityBreakdown: defaultSeedAggs.commodityBreakdown,
-  deliveries: DEFAULT_SEED_DELIVERIES,
-  cooperatives: DEFAULT_SEED_COOPERATIVES,
-  kitchens: DEFAULT_SEED_KITCHENS,
-};

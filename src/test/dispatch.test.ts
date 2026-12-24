@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { createTestDatabase } from './helpers/db';
 import { seedDatabase } from '@/db/seed';
 import type { AppDatabase } from '@/db/client';
+import { recordFarmerProcurement } from '@/lib/procurement-service';
 import {
   createDeliveryDispatch,
+  dispatchProcurementPool,
   extractQrToken,
   generateDispatchQrToken,
   generateQrCodeDataUrl,
@@ -137,6 +139,70 @@ describe('Delivery Dispatch Validation, QR Token Generation & Service', () => {
       });
 
       expect(response.success).toBe(false);
+    });
+
+    it('refuses goods from a farmer of another cooperative', async () => {
+      const response = await createDeliveryDispatch(db, {
+        role: 'KOPERASI_ADMIN',
+        cooperativeId: 1,
+        kitchenId: 1,
+        scheduledDate: '2026-11-07',
+        items: [{ commodityId: 1, farmerId: 3, quantity: 100, unitPrice: 13500 }],
+      });
+      expect(response.success).toBe(false);
+    });
+  });
+
+  describe('dispatchProcurementPool', () => {
+    function recordPurchase(): number {
+      const recorded = recordFarmerProcurement(db, {
+        role: 'KOPERASI_ADMIN',
+        cooperativeId: 1,
+        farmerId: 1,
+        commodityId: 1,
+        quantity: 120,
+        unitPrice: 13500,
+      });
+      if (!recorded.success) throw new Error(recorded.error);
+      return recorded.item.deliveryId;
+    }
+
+    it('sends recorded purchases once, to the chosen kitchen and date', async () => {
+      const request = {
+        role: 'KOPERASI_ADMIN',
+        cooperativeId: 1,
+        deliveryId: recordPurchase(),
+        kitchenId: 2,
+        scheduledDate: '2026-12-24',
+      } as const;
+      const sent = await dispatchProcurementPool(db, request);
+      if (!sent.success) throw new Error(sent.error);
+      expect(sent.dispatch).toMatchObject({
+        id: request.deliveryId,
+        status: 'DISPATCHED',
+        kitchenId: 2,
+        scheduledDate: '2026-12-24',
+        totalValue: 120 * 13500,
+      });
+      expect((await dispatchProcurementPool(db, request)).success).toBe(false);
+    });
+
+    it('refuses other roles, other cooperatives, bad dates and unknown kitchens', async () => {
+      const valid = {
+        role: 'KOPERASI_ADMIN',
+        cooperativeId: 1,
+        deliveryId: recordPurchase(),
+        kitchenId: 1,
+        scheduledDate: '2026-12-24',
+      } as const;
+      for (const change of [
+        { role: 'SPPG_STAFF' as const },
+        { cooperativeId: 2 },
+        { scheduledDate: '2026-02-31' },
+        { kitchenId: 99 },
+      ]) {
+        expect((await dispatchProcurementPool(db, { ...valid, ...change })).success).toBe(false);
+      }
     });
   });
 });

@@ -16,9 +16,11 @@ import type {
   CreateDeliveryDispatchRequest,
   CreateDeliveryDispatchResult,
   DeliveryPassView,
+  DispatchProcurementPoolRequest,
 } from '@/lib/dispatch';
 import { calculateLineTotal, formatRupiah } from '@/lib/procurement';
 import type { Commodity, Cooperative, Farmer, Kitchen } from '@/db/schema';
+import { CONNECTION_LOST_MESSAGE, useDraft } from '@/lib/use-draft';
 import { cn } from '@/lib/utils';
 
 /** Props for the DispatchOrderBuilder component. */
@@ -28,9 +30,22 @@ export interface DispatchOrderBuilderProps {
   readonly farmers: readonly Farmer[];
   readonly commodities: readonly Commodity[];
   readonly initialDispatches: readonly DeliveryPassView[];
-  readonly onCreateDispatch?: (
+  /** Today's date in Asia/Jakarta (YYYY-MM-DD). */
+  readonly today: string;
+  readonly onCreateDispatch: (
     request: CreateDeliveryDispatchRequest,
   ) => Promise<CreateDeliveryDispatchResult>;
+  /** Sends the recorded procurement pool without retyping it. */
+  readonly onDispatchPool: (
+    request: DispatchProcurementPoolRequest,
+  ) => Promise<CreateDeliveryDispatchResult>;
+}
+
+/** Dispatch form as saved on the phone. */
+interface DispatchDraft {
+  readonly kitchenId: number;
+  readonly scheduledDate: string;
+  readonly rows: readonly DraftDispatchRow[];
 }
 
 interface DraftDispatchRow {
@@ -39,6 +54,19 @@ interface DraftDispatchRow {
   readonly farmerId: number;
   readonly quantity: string;
   readonly unitPrice: string;
+}
+
+/** Keeps server data, but prefers a locally issued pass until the server list includes it. */
+function mergeDispatches(
+  fromServer: readonly DeliveryPassView[],
+  issued: readonly DeliveryPassView[],
+): readonly DeliveryPassView[] {
+  const upToDateIds = new Set(
+    fromServer.filter((pass) => pass.status !== 'DRAFT').map((pass) => pass.id),
+  );
+  const pending = issued.filter((pass) => !upToDateIds.has(pass.id));
+  const pendingIds = new Set(pending.map((pass) => pass.id));
+  return [...pending, ...fromServer.filter((pass) => !pendingIds.has(pass.id))];
 }
 
 /**
@@ -51,41 +79,46 @@ export function DispatchOrderBuilder({
   farmers,
   commodities,
   initialDispatches,
+  today,
   onCreateDispatch,
+  onDispatchPool,
 }: DispatchOrderBuilderProps) {
-  const { role, canPerform } = useSession();
+  const { role } = useSession();
 
-  const [dispatches, setDispatches] = useState<readonly DeliveryPassView[]>(
-    initialDispatches,
+  const [issuedPasses, setIssuedPasses] = useState<readonly DeliveryPassView[]>([]);
+  const allDispatches = useMemo(
+    () => mergeDispatches(initialDispatches, issuedPasses),
+    [initialDispatches, issuedPasses],
   );
-  const [selectedPassId, setSelectedPassId] = useState<number>(
-    initialDispatches[0]?.id ?? 0,
-  );
-  const [kitchenId, setKitchenId] = useState<number>(kitchens[0]?.id ?? 1);
-  const [scheduledDate, setScheduledDate] = useState<string>('2026-11-06');
-  const [rows, setRows] = useState<readonly DraftDispatchRow[]>(() => {
-    const firstCommodity = commodities[0];
-    const firstFarmer = farmers[0];
-    return [
+  const dispatches = allDispatches.filter((pass) => pass.status !== 'DRAFT');
+  const pool = allDispatches.find((pass) => pass.status === 'DRAFT' && pass.items.length > 0);
+
+  const [selectedPassId, setSelectedPassId] = useState<number | null>(null);
+  const [initialDraft] = useState<DispatchDraft>(() => ({
+    kitchenId:
+      (kitchens.find((kitchen) => kitchen.regency === cooperative.regency) ?? kitchens[0])?.id ?? 0,
+    scheduledDate: today,
+    rows: [
       {
         key: 'row-1',
-        commodityId: firstCommodity?.id ?? 1,
-        farmerId: firstFarmer?.id ?? 1,
-        quantity: '150',
-        unitPrice: String(firstCommodity?.benchmarkPrice ?? 13500),
+        commodityId: commodities[0]?.id ?? 0,
+        farmerId: farmers[0]?.id ?? 0,
+        quantity: '',
+        unitPrice: String(commodities[0]?.benchmarkPrice ?? ''),
       },
-    ];
-  });
+    ],
+  }));
+  const [{ kitchenId, scheduledDate, rows }, updateDraft, clearDraft] = useDraft<DispatchDraft>(
+    `dispatch:${cooperative.id}`,
+    initialDraft,
+  );
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{
     readonly type: 'success' | 'error';
     readonly message: string;
   } | null>(null);
 
-  const activePass = useMemo(
-    () => dispatches.find((d) => d.id === selectedPassId) ?? dispatches[0] ?? null,
-    [dispatches, selectedPassId],
-  );
+  const activePass = dispatches.find((d) => d.id === selectedPassId) ?? dispatches[0] ?? null;
 
   const estimatedTotal = useMemo(
     () =>
@@ -97,31 +130,33 @@ export function DispatchOrderBuilder({
   );
 
   const handleAddRow = () => {
-    const nextCommodity = commodities[rows.length % commodities.length] ?? commodities[0];
-    const nextFarmer = farmers[rows.length % farmers.length] ?? farmers[0];
-    setRows((prev) => [
-      ...prev,
-      {
-        key: `row-${Date.now()}-${prev.length + 1}`,
-        commodityId: nextCommodity?.id ?? 1,
-        farmerId: nextFarmer?.id ?? 1,
-        quantity: '100',
-        unitPrice: String(nextCommodity?.benchmarkPrice ?? 13500),
-      },
-    ]);
+    const nextCommodity = commodities[rows.length % commodities.length];
+    const nextFarmer = farmers[rows.length % farmers.length];
+    updateDraft({
+      rows: [
+        ...rows,
+        {
+          key: `row-${Date.now()}-${rows.length + 1}`,
+          commodityId: nextCommodity?.id ?? 0,
+          farmerId: nextFarmer?.id ?? 0,
+          quantity: '',
+          unitPrice: String(nextCommodity?.benchmarkPrice ?? ''),
+        },
+      ],
+    });
   };
 
   const handleRemoveRow = (key: string) => {
     if (rows.length <= 1) {
       return;
     }
-    setRows((prev) => prev.filter((row) => row.key !== key));
+    updateDraft({ rows: rows.filter((row) => row.key !== key) });
   };
 
   const handleRowCommodityChange = (key: string, newCommodityId: number) => {
     const found = commodities.find((c) => c.id === newCommodityId);
-    setRows((prev) =>
-      prev.map((row) =>
+    updateDraft({
+      rows: rows.map((row) =>
         row.key === key
           ? {
               ...row,
@@ -130,7 +165,7 @@ export function DispatchOrderBuilder({
             }
           : row,
       ),
-    );
+    });
   };
 
   const handleRowChange = (
@@ -138,22 +173,42 @@ export function DispatchOrderBuilder({
     field: 'farmerId' | 'quantity' | 'unitPrice',
     value: string | number,
   ) => {
-    setRows((prev) =>
-      prev.map((row) => (row.key === key ? { ...row, [field]: value } : row)),
-    );
+    updateDraft({
+      rows: rows.map((row) => (row.key === key ? { ...row, [field]: value } : row)),
+    });
+  };
+
+  /** Runs either way of issuing a Surat Jalan and shows its outcome. */
+  const issuePass = async (
+    send: () => Promise<CreateDeliveryDispatchResult>,
+  ): Promise<boolean> => {
+    setFeedback(null);
+    setIsSubmitting(true);
+    try {
+      const response = await send();
+      if (!response.success) {
+        setFeedback({ type: 'error', message: response.error });
+        return false;
+      }
+      setIssuedPasses((prev) => [response.dispatch, ...prev]);
+      setSelectedPassId(response.dispatch.id);
+      setFeedback({
+        type: 'success',
+        message: `Surat Jalan Digital berhasil diterbitkan dengan token ${response.dispatch.qrToken}!`,
+      });
+      return true;
+    } catch {
+      setFeedback({ type: 'error', message: CONNECTION_LOST_MESSAGE });
+      return false;
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setFeedback(null);
-
-    if (!onCreateDispatch) {
-      return;
-    }
-
-    setIsSubmitting(true);
-    try {
-      const response = await onCreateDispatch({
+    const issued = await issuePass(() =>
+      onCreateDispatch({
         role,
         cooperativeId: cooperative.id,
         kitchenId,
@@ -164,29 +219,15 @@ export function DispatchOrderBuilder({
           quantity: Number(row.quantity),
           unitPrice: Number(row.unitPrice),
         })),
-      });
-
-      if (!response.success) {
-        setFeedback({ type: 'error', message: response.error });
-        return;
-      }
-
-      setDispatches((prev) => [response.dispatch, ...prev]);
-      setSelectedPassId(response.dispatch.id);
-      setFeedback({
-        type: 'success',
-        message: `Surat Jalan Digital berhasil diterbitkan dengan token ${response.dispatch.qrToken}!`,
-      });
-    } finally {
-      setIsSubmitting(false);
+      }),
+    );
+    if (issued) {
+      clearDraft();
     }
   };
 
-  const canCreateDispatch = canPerform('CREATE_DISPATCH');
-
   return (
     <section className="space-y-8" aria-labelledby="dispatch-section-heading">
-      {canCreateDispatch ? (
         <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-3">
@@ -220,7 +261,7 @@ export function DispatchOrderBuilder({
                 <select
                   id="dispatch-kitchen"
                   value={kitchenId}
-                  onChange={(e) => setKitchenId(Number(e.target.value))}
+                  onChange={(e) => updateDraft({ kitchenId: Number(e.target.value) })}
                   className="mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                 >
                   {kitchens.map((kitchen) => (
@@ -244,22 +285,55 @@ export function DispatchOrderBuilder({
                   type="date"
                   required
                   value={scheduledDate}
-                  onChange={(e) => setScheduledDate(e.target.value)}
+                  onChange={(e) => updateDraft({ scheduledDate: e.target.value })}
                   className="mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                 />
               </div>
             </div>
 
+            {pool ? (
+              <div className="flex flex-col gap-3 rounded-xl border border-emerald-300 bg-emerald-50 p-4 sm:flex-row sm:items-center sm:justify-between">
+                <div className="text-sm text-stone-800">
+                  <p className="font-bold text-emerald-950">Stok pengadaan siap kirim</p>
+                  <p className="text-xs">
+                    {pool.items
+                      .map((item) => `${item.commodityName} ${item.quantity} ${item.unit}`)
+                      .join(', ')}{' '}
+                    ({formatRupiah(pool.totalValue)})
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isSubmitting}
+                  onClick={() =>
+                    void issuePass(() =>
+                      onDispatchPool({
+                        role,
+                        cooperativeId: cooperative.id,
+                        deliveryId: pool.id,
+                        kitchenId,
+                        scheduledDate,
+                      }),
+                    )
+                  }
+                  className="inline-flex min-h-12 shrink-0 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-5 py-2.5 text-sm font-bold text-white hover:bg-emerald-800 disabled:opacity-60"
+                >
+                  <Truck className="h-4 w-4" aria-hidden="true" />
+                  <span>Kirim Stok Ini</span>
+                </button>
+              </div>
+            ) : null}
+
             {/* Line Item Picker */}
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-bold text-stone-900">
-                  Daftar Muatan Komoditas Pengiriman
+                  Atau Susun Muatan Baru
                 </h3>
                 <button
                   type="button"
                   onClick={handleAddRow}
-                  className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-emerald-600/40 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800 transition-colors hover:bg-emerald-100"
+                  className="inline-flex min-h-12 items-center gap-1.5 rounded-xl border border-emerald-600/40 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800 transition-colors hover:bg-emerald-100"
                 >
                   <Plus className="h-4 w-4" aria-hidden="true" />
                   <span>Tambah Baris Komoditas</span>
@@ -287,7 +361,7 @@ export function DispatchOrderBuilder({
                           onChange={(e) =>
                             handleRowCommodityChange(row.key, Number(e.target.value))
                           }
-                          className="mt-1 block min-h-11 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs text-stone-900"
+                          className="mt-1 block min-h-12 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs text-stone-900"
                         >
                           {commodities.map((c) => (
                             <option key={c.id} value={c.id}>
@@ -310,7 +384,7 @@ export function DispatchOrderBuilder({
                           onChange={(e) =>
                             handleRowChange(row.key, 'farmerId', Number(e.target.value))
                           }
-                          className="mt-1 block min-h-11 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs text-stone-900"
+                          className="mt-1 block min-h-12 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs text-stone-900"
                         >
                           {farmers.map((f) => (
                             <option key={f.id} value={f.id}>
@@ -330,14 +404,14 @@ export function DispatchOrderBuilder({
                         <input
                           id={`item-qty-${index}`}
                           type="number"
-                          min="1"
+                          min="0.01"
                           step="any"
                           required
                           value={row.quantity}
                           onChange={(e) =>
                             handleRowChange(row.key, 'quantity', e.target.value)
                           }
-                          className="mt-1 block min-h-11 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs text-stone-900"
+                          className="mt-1 block min-h-12 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs text-stone-900"
                         />
                       </div>
 
@@ -358,7 +432,7 @@ export function DispatchOrderBuilder({
                           onChange={(e) =>
                             handleRowChange(row.key, 'unitPrice', e.target.value)
                           }
-                          className="mt-1 block min-h-11 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs text-stone-900"
+                          className="mt-1 block min-h-12 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs text-stone-900"
                         />
                       </div>
 
@@ -368,7 +442,7 @@ export function DispatchOrderBuilder({
                           onClick={() => handleRemoveRow(row.key)}
                           disabled={rows.length <= 1}
                           aria-label={`Hapus baris komoditas ${index + 1}`}
-                          className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-stone-300 bg-white text-stone-600 hover:bg-red-50 hover:text-red-700 disabled:opacity-40"
+                          className="inline-flex min-h-12 min-w-11 items-center justify-center rounded-lg border border-stone-300 bg-white text-stone-600 hover:bg-red-50 hover:text-red-700 disabled:opacity-40"
                         >
                           <Trash2 className="h-4 w-4" aria-hidden="true" />
                         </button>
@@ -421,7 +495,6 @@ export function DispatchOrderBuilder({
             </div>
           </form>
         </div>
-      ) : null}
 
       {/* Digital Delivery Pass Selector & Active Surat Jalan Digital View */}
       {dispatches.length > 0 ? (
@@ -443,7 +516,7 @@ export function DispatchOrderBuilder({
                     type="button"
                     onClick={() => setSelectedPassId(pass.id)}
                     className={cn(
-                      'inline-flex min-h-11 items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-bold transition-colors',
+                      'inline-flex min-h-12 items-center gap-2 rounded-xl px-3.5 py-2 text-xs font-bold transition-colors',
                       isSelected
                         ? 'bg-emerald-700 text-white shadow-2xs'
                         : 'border border-stone-300 bg-white text-stone-700 hover:bg-stone-100',

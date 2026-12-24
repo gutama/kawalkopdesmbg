@@ -2,7 +2,6 @@
 import { describe, expect, it } from 'vitest';
 import { seedDatabase } from '@/db/seed';
 import {
-  compressAndStoreReportPhoto,
   filterWhistleblowerSnapshot,
   getPublicWhistleblowerSnapshot,
   maskReporterIdentity,
@@ -10,6 +9,7 @@ import {
   triageCommunityReport,
 } from '@/lib/whistleblower';
 import { createTestDatabase } from './helpers/db';
+import { TEST_PHOTO } from './helpers/photo';
 
 describe('Whistleblower Service & Privacy Layer', () => {
   it('masks reporter names when non-anonymous and returns Pelapor Anonim when anonymous', () => {
@@ -19,25 +19,6 @@ describe('Whistleblower Service & Privacy Layer', () => {
     expect(maskReporterIdentity('Ibu Rina Marlina', false)).toBe('Ibu R*** M***');
     expect(maskReporterIdentity('Pak Slamet Riyadi', false)).toBe('Pak S*** R***');
     expect(maskReporterIdentity('Andi Wijaya', false)).toBe('A*** W***');
-  });
-
-  it('generates deterministic /uploads/reports/ paths for compressed photo evidence', () => {
-    expect(compressAndStoreReportPhoto('kualitas_pangan', null)).toBeNull();
-    expect(compressAndStoreReportPhoto('kualitas_pangan', '   ')).toBeNull();
-    expect(
-      compressAndStoreReportPhoto('kualitas_pangan', '/uploads/reports/existing.jpg'),
-    ).toBe('/uploads/reports/existing.jpg');
-
-    const pathA = compressAndStoreReportPhoto(
-      'kualitas_pangan',
-      'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
-    );
-    const pathB = compressAndStoreReportPhoto(
-      'kualitas_pangan',
-      'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
-    );
-    expect(pathA).toMatch(/^\/uploads\/reports\/report-kualitas-pangan-[a-f0-9]{10}\.jpg$/);
-    expect(pathA).toBe(pathB);
   });
 
   it('aggregates seeded community reports and strips all reporter contact numbers', () => {
@@ -120,7 +101,7 @@ describe('Whistleblower Service & Privacy Layer', () => {
       title: 'Selisih berat bersih beras di karung pengiriman Subang',
       description:
         'Saat ditimbang ulang di dapur SPPG Subang Kota, dua karung beras berkurang sekitar 3 kg dari label.',
-      photoData: 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==',
+      photoData: TEST_PHOTO,
     });
 
     expect(submitted.success).toBe(true);
@@ -144,9 +125,22 @@ describe('Whistleblower Service & Privacy Layer', () => {
     });
     expect(unauthorizedTriage.success).toBe(false);
 
+    // A cooperative the report is not about cannot answer it
+    expect(
+      triageCommunityReport(db, {
+        role: 'KOPERASI_ADMIN',
+        actorCooperativeId: 2,
+        reportId: submitted.report.id,
+        newStatus: 'SELESAI',
+        responseNote: 'Mencoba menutup laporan koperasi lain.',
+        respondedBy: 'Koperasi lain',
+      }).success,
+    ).toBe(false);
+
     // Koperasi Admin triages to DITINDAKLANJUTI
     const inProgressTriage = triageCommunityReport(db, {
       role: 'KOPERASI_ADMIN',
+      actorCooperativeId: 1,
       reportId: submitted.report.id,
       newStatus: 'DITINDAKLANJUTI',
       responseNote: 'Tim gudang koperasi sedang melakukan timbang ulang karung cadangan.',
@@ -160,6 +154,7 @@ describe('Whistleblower Service & Privacy Layer', () => {
     // SPPG Staff resolves report to SELESAI
     const resolvedTriage = triageCommunityReport(db, {
       role: 'SPPG_STAFF',
+      actorKitchenId: 1,
       reportId: submitted.report.id,
       newStatus: 'SELESAI',
       responseNote: 'Kekurangan 3 kg beras telah diganti dan diverifikasi ulang oleh kepala dapur.',
@@ -169,6 +164,18 @@ describe('Whistleblower Service & Privacy Layer', () => {
     if (!resolvedTriage.success) return;
     expect(resolvedTriage.report.status).toBe('SELESAI');
     expect(resolvedTriage.report.resolvedAtIso).not.toBeNull();
+
+    // A closed report stays closed
+    expect(
+      triageCommunityReport(db, {
+        role: 'KOPERASI_ADMIN',
+        actorCooperativeId: 1,
+        reportId: submitted.report.id,
+        newStatus: 'DITINDAKLANJUTI',
+        responseNote: 'Mencoba membuka ulang laporan.',
+        respondedBy: 'Pak Tatang Ruhiyat',
+      }).success,
+    ).toBe(false);
 
     db.$client.close();
   });

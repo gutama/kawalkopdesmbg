@@ -1,43 +1,36 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import React from 'react';
 import {
   USER_ROLES,
   DEFAULT_ROLE,
   DEMO_PERSONAS,
-  SESSION_STORAGE_KEY,
   isValidRole,
   parseRole,
   getPersonaByRole,
   canPerformAction,
   getNavigationItemsForRole,
-  loadStoredRole,
-  saveStoredRole,
   type UserRole,
 } from '@/lib/session';
 import { SessionProvider, useSession } from '@/components/session-provider';
 import { AppHeader } from '@/components/app-header';
-import Home from '@/app/page';
-import RootLayout from '@/app/layout';
+import { HomeView } from '@/components/home-view';
+import { RoleGate } from '@/components/role-gate';
+import { createSeededSnapshots } from './helpers/snapshots';
 
 vi.mock('next/navigation', () => ({
   usePathname: () => '/',
 }));
 
-vi.mock('next/font/google', () => ({
-  Geist: () => ({ variable: '--font-geist-sans' }),
-  Geist_Mono: () => ({ variable: '--font-geist-mono' }),
-  Plus_Jakarta_Sans: () => ({ variable: '--font-geist-sans' }),
-  JetBrains_Mono: () => ({ variable: '--font-geist-mono' }),
-}));
-
-vi.mock('@/app/actions', () => ({
-  loadPublicTransparencySnapshotAction: vi.fn().mockResolvedValue(null),
-}));
-
 describe('Session & Role Validation Helpers', () => {
-  it('defines the three supported KawalKopdesMBG user roles', () => {
-    expect(USER_ROLES).toEqual(['KOPERASI_ADMIN', 'SPPG_STAFF', 'PUBLIC_OBSERVER']);
+  it('defines the supported KawalKopdesMBG user roles', () => {
+    expect(USER_ROLES).toEqual([
+      'KOPERASI_ADMIN',
+      'SPPG_STAFF',
+      'FARMER',
+      'OVERSIGHT_BODY',
+      'PUBLIC_OBSERVER',
+    ]);
     expect(DEFAULT_ROLE).toBe('PUBLIC_OBSERVER');
   });
 
@@ -60,7 +53,7 @@ describe('Session & Role Validation Helpers', () => {
   });
 
   it('returns Indonesian demo personas for every role', () => {
-    expect(DEMO_PERSONAS).toHaveLength(3);
+    expect(DEMO_PERSONAS).toHaveLength(5);
 
     const koperasiPersona = getPersonaByRole('KOPERASI_ADMIN');
     expect(koperasiPersona.role).toBe('KOPERASI_ADMIN');
@@ -100,6 +93,15 @@ describe('Session & Role Validation Helpers', () => {
     expect(canPerformAction('PUBLIC_OBSERVER', 'TRIAGE_REPORT')).toBe(false);
   });
 
+  it('keeps farmer and oversight permissions separate from operations', () => {
+    expect(canPerformAction('FARMER', 'OFFER_SUPPLY')).toBe(true);
+    expect(canPerformAction('FARMER', 'CONFIRM_PURCHASE')).toBe(true);
+    expect(canPerformAction('FARMER', 'RECORD_PROCUREMENT')).toBe(false);
+    expect(canPerformAction('OVERSIGHT_BODY', 'VIEW_AUDIT_LOG')).toBe(true);
+    expect(canPerformAction('OVERSIGHT_BODY', 'TRIAGE_REPORT')).toBe(false);
+    expect(canPerformAction('KOPERASI_ADMIN', 'VIEW_AUDIT_LOG')).toBe(false);
+  });
+
   it('returns customized navigation items for each role', () => {
     const publicNav = getNavigationItemsForRole('PUBLIC_OBSERVER');
     expect(publicNav.map((item) => item.href)).toEqual(['/', '/laporan']);
@@ -109,41 +111,6 @@ describe('Session & Role Validation Helpers', () => {
 
     const sppgNav = getNavigationItemsForRole('SPPG_STAFF');
     expect(sppgNav.map((item) => item.href)).toEqual(['/', '/sppg', '/laporan']);
-  });
-
-  it('loads and saves role to storage safely including when storage is unavailable or throws', () => {
-    const mockStorage = {
-      store: {} as Record<string, string>,
-      getItem(key: string) {
-        return this.store[key] ?? null;
-      },
-      setItem(key: string, value: string) {
-        this.store[key] = value;
-      },
-    };
-
-    expect(loadStoredRole(mockStorage)).toBe('PUBLIC_OBSERVER');
-
-    saveStoredRole('KOPERASI_ADMIN', mockStorage);
-    expect(mockStorage.store[SESSION_STORAGE_KEY]).toBe('KOPERASI_ADMIN');
-    expect(loadStoredRole(mockStorage)).toBe('KOPERASI_ADMIN');
-
-    mockStorage.store[SESSION_STORAGE_KEY] = 'CORRUPTED_VALUE';
-    expect(loadStoredRole(mockStorage)).toBe('PUBLIC_OBSERVER');
-
-    expect(loadStoredRole(null)).toBe('PUBLIC_OBSERVER');
-    expect(() => saveStoredRole('SPPG_STAFF', null)).not.toThrow();
-
-    const throwingStorage = {
-      getItem(): string | null {
-        throw new Error('Storage blocked');
-      },
-      setItem(): void {
-        throw new Error('Storage blocked');
-      },
-    };
-    expect(loadStoredRole(throwingStorage)).toBe('PUBLIC_OBSERVER');
-    expect(() => saveStoredRole('SPPG_STAFF', throwingStorage)).not.toThrow();
   });
 });
 
@@ -162,10 +129,6 @@ function SessionConsumerProbe() {
 }
 
 describe('SessionProvider & AppHeader Role Switcher UI', () => {
-  beforeEach(() => {
-    window.localStorage.clear();
-  });
-
   it('throws a helpful error if useSession is called outside SessionProvider', () => {
     const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(() => render(<SessionConsumerProbe />)).toThrow(
@@ -174,9 +137,10 @@ describe('SessionProvider & AppHeader Role Switcher UI', () => {
     consoleSpy.mockRestore();
   });
 
-  it('provides session context and persists role transitions to localStorage', () => {
+  it('provides session context and asks the server to remember a role change', () => {
+    const onRoleChange = vi.fn().mockResolvedValue(undefined);
     render(
-      <SessionProvider>
+      <SessionProvider onRoleChange={onRoleChange}>
         <SessionConsumerProbe />
       </SessionProvider>,
     );
@@ -189,20 +153,33 @@ describe('SessionProvider & AppHeader Role Switcher UI', () => {
     expect(screen.getByTestId('active-role')).toHaveTextContent('KOPERASI_ADMIN');
     expect(screen.getByTestId('active-persona')).toHaveTextContent('Pak Tatang Ruhiyat');
     expect(screen.getByTestId('can-dispatch')).toHaveTextContent('true');
-    expect(window.localStorage.getItem(SESSION_STORAGE_KEY)).toBe('KOPERASI_ADMIN');
+    expect(onRoleChange).toHaveBeenCalledWith('KOPERASI_ADMIN');
   });
 
-  it('hydrates initial role from localStorage if a valid role is stored', () => {
-    window.localStorage.setItem(SESSION_STORAGE_KEY, 'SPPG_STAFF');
-
+  it('returns to the previous role when the server cannot be reached', async () => {
     render(
-      <SessionProvider>
+      <SessionProvider
+        initialRole="SPPG_STAFF"
+        onRoleChange={vi.fn().mockRejectedValue(new Error('offline'))}
+      >
         <SessionConsumerProbe />
       </SessionProvider>,
     );
+    fireEvent.click(screen.getByText('Switch to Koperasi'));
+    await waitFor(() =>
+      expect(screen.getByTestId('active-role')).toHaveTextContent('SPPG_STAFF'),
+    );
+  });
 
-    expect(screen.getByTestId('active-role')).toHaveTextContent('SPPG_STAFF');
-    expect(screen.getByTestId('active-persona')).toHaveTextContent('Ibu Siti Aminah');
+  it('offers the required role when a portal is closed to the active one', () => {
+    const onRoleChange = vi.fn().mockResolvedValue(undefined);
+    render(
+      <SessionProvider onRoleChange={onRoleChange}>
+        <RoleGate requiredRole="SPPG_STAFF" purpose="memeriksa kiriman" />
+      </SessionProvider>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: /Beralih ke Peran Petugas Dapur SPPG/i }));
+    expect(onRoleChange).toHaveBeenCalledWith('SPPG_STAFF');
   });
 
   it('renders AppHeader with persona switcher and updates navigation links by active role', () => {
@@ -241,7 +218,7 @@ describe('SessionProvider & AppHeader Role Switcher UI', () => {
   it('renders Home page and switches active persona cards and quick action links', () => {
     render(
       <SessionProvider initialRole="PUBLIC_OBSERVER">
-        <Home />
+        <HomeView snapshot={createSeededSnapshots().transparency} />
       </SessionProvider>,
     );
 
@@ -258,13 +235,5 @@ describe('SessionProvider & AppHeader Role Switcher UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Gunakan Peran Petugas Dapur SPPG/i }));
     expect(screen.getByRole('link', { name: /Buka Verifikasi SPPG/i })).toBeInTheDocument();
-  });
-
-  it('wraps application content in RootLayout with SessionProvider and AppHeader', () => {
-    const layoutElement = RootLayout({
-      children: <div data-testid="layout-child">Konten Uji</div>,
-    });
-    expect(layoutElement).toBeTruthy();
-    expect(layoutElement.props.lang).toBe('id');
   });
 });
