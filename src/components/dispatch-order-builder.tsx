@@ -11,7 +11,7 @@ import {
   Truck,
 } from 'lucide-react';
 import { useSession } from '@/components/session-provider';
-import { DeliveryPassCard } from '@/components/delivery-pass-card';
+import { DELIVERY_STATUS_LABELS, DeliveryPassCard } from '@/components/delivery-pass-card';
 import type {
   CreateDeliveryDispatchRequest,
   CreateDeliveryDispatchResult,
@@ -328,7 +328,7 @@ export function DispatchOrderBuilder({
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-bold text-stone-900">
-                  Atau Susun Muatan Baru
+                  {pool ? 'Atau Susun Muatan Baru' : 'Susun Muatan'}
                 </h3>
                 <button
                   type="button"
@@ -526,7 +526,7 @@ export function DispatchOrderBuilder({
                     <span>•</span>
                     <span>{pass.scheduledDate}</span>
                     <span className="rounded-md bg-black/10 px-1.5 py-0.5 text-[10px]">
-                      {pass.status}
+                      {DELIVERY_STATUS_LABELS[pass.status]}
                     </span>
                   </button>
                 );

@@ -225,5 +225,24 @@ describe('Procurement Service & UI Components', () => {
 
       expect(screen.getAllByText(/175 kg/i).length).toBeGreaterThanOrEqual(2);
     });
+
+    it('keeps the entry when the connection drops and the page reloads', async () => {
+      const portal = (
+        <SessionProvider initialRole="KOPERASI_ADMIN">
+          <ProcurementWorkspace
+            initialWorkspace={getCooperativeProcurementWorkspace(db, 1)}
+            onSubmitProcurement={() => Promise.reject(new Error('offline'))}
+          />
+        </SessionProvider>
+      );
+      const view = render(portal);
+      fireEvent.change(screen.getByLabelText(/Jumlah Pasokan/i), { target: { value: '88' } });
+      fireEvent.click(screen.getByRole('button', { name: /Simpan Catatan Pengadaan/i }));
+      expect(await screen.findByText(/Sinyal terputus/i)).toBeInTheDocument();
+
+      view.unmount();
+      render(portal);
+      expect(screen.getByLabelText(/Jumlah Pasokan/i)).toHaveValue(88);
+    });
   });
 });

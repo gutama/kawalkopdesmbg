@@ -28,16 +28,18 @@ export interface FarmerPortalProps {
 }
 
 const DELIVERY_LABELS: Record<DeliveryStatus, string> = {
-  DRAFT: 'Disiapkan koperasi',
-  DISPATCHED: 'Dalam perjalanan ke dapur',
-  VERIFIED: 'Diterima dapur MBG',
-  REJECTED: 'Ditolak dapur MBG',
+  DRAFT: 'disiapkan koperasi',
+  DISPATCHED: 'dalam perjalanan ke dapur',
+  VERIFIED: 'diterima dapur MBG',
+  REJECTED: 'ditolak dapur MBG',
 };
 
 const OFFER_LABELS: Record<SupplyOfferStatus, string> = {
   OPEN: 'Menunggu koperasi',
   ACCEPTED: 'Dibeli koperasi',
 };
+
+const EMPTY_NOTE = { note: '' };
 
 const FIELD_CLASS =
   'mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-base text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20';
@@ -51,7 +53,7 @@ function PurchaseReceipt({
   readonly onAnswer: FarmerPortalProps['onAnswerPurchase'];
 }) {
   const [isDisputing, setIsDisputing] = useState<boolean>(false);
-  const [note, setNote] = useState<string>('');
+  const [{ note }, updateNote, clearNote] = useDraft(`dispute:${purchase.itemId}`, EMPTY_NOTE);
   const [error, setError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState<boolean>(false);
 
@@ -62,7 +64,9 @@ function PurchaseReceipt({
       const result = await onAnswer({ itemId: purchase.itemId, status, note });
       if (!result.success) {
         setError(result.error);
+        return;
       }
+      clearNote();
     } catch {
       setError(CONNECTION_LOST_MESSAGE);
     } finally {
@@ -83,10 +87,10 @@ function PurchaseReceipt({
             {formatRupiah(purchase.unitPrice)} per {purchase.unit}
           </p>
           <p className="text-xs text-stone-500">
-            {purchase.scheduledDate}, {DELIVERY_LABELS[purchase.deliveryStatus].toLowerCase()}
+            {purchase.scheduledDate}, {DELIVERY_LABELS[purchase.deliveryStatus]}
           </p>
         </div>
-        <div className="text-right">
+        <div className="sm:text-right">
           <p className="text-lg font-bold text-emerald-800">{formatRupiah(purchase.totalValue)}</p>
           <p className={cn('text-xs font-semibold', isUnderpaid ? 'text-red-700' : 'text-stone-600')}>
             {purchase.evaluation.label}
@@ -124,7 +128,7 @@ function PurchaseReceipt({
             id={`dispute-${purchase.itemId}`}
             rows={3}
             value={note}
-            onChange={(e) => setNote(e.target.value)}
+            onChange={(e) => updateNote({ note: e.target.value })}
             placeholder="Contoh: saya menyetor 120 kg, tetapi tercatat 100 kg"
             className={FIELD_CLASS}
           />

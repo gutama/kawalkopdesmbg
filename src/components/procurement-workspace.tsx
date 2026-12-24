@@ -25,7 +25,7 @@ import type {
   RecordFarmerProcurementRequest,
   RecordFarmerProcurementResult,
 } from '@/lib/procurement-service';
-import { CONNECTION_LOST_MESSAGE } from '@/lib/use-draft';
+import { CONNECTION_LOST_MESSAGE, useDraft } from '@/lib/use-draft';
 import { cn } from '@/lib/utils';
 
 /** Props for the ProcurementWorkspace component. */
@@ -56,16 +56,17 @@ export function ProcurementWorkspace({
   const [items, setItems] = useState<readonly ProcurementLedgerItem[]>(
     initialWorkspace.items,
   );
-  const [selectedFarmerId, setSelectedFarmerId] = useState<number>(
-    initialWorkspace.farmers[0]?.id ?? 1,
+  const [initialForm] = useState(() => ({
+    farmerId: initialWorkspace.farmers[0]?.id ?? 0,
+    commodityId: initialWorkspace.commodities[0]?.id ?? 0,
+    quantity: '',
+    unitPrice: String(initialWorkspace.commodities[0]?.benchmarkPrice ?? ''),
+  }));
+  const [form, updateForm, clearForm] = useDraft(
+    `procurement:${initialWorkspace.cooperative.id}`,
+    initialForm,
   );
-  const [selectedCommodityId, setSelectedCommodityId] = useState<number>(
-    initialWorkspace.commodities[0]?.id ?? 1,
-  );
-  const [quantity, setQuantity] = useState<string>('100');
-  const [unitPrice, setUnitPrice] = useState<string>(
-    String(initialWorkspace.commodities[0]?.benchmarkPrice ?? 13500),
-  );
+  const { farmerId: selectedFarmerId, commodityId: selectedCommodityId, quantity, unitPrice } = form;
   const [selectedOffer, setSelectedOffer] = useState<OpenSupplyOffer | null>(null);
   const [boughtOfferIds, setBoughtOfferIds] = useState<readonly number[]>([]);
   const openOffers = initialWorkspace.openOffers.filter(
@@ -97,18 +98,17 @@ export function ProcurementWorkspace({
   );
 
   const handleCommodityChange = (newCommodityId: number) => {
-    setSelectedCommodityId(newCommodityId);
     const found = initialWorkspace.commodities.find((c) => c.id === newCommodityId);
-    if (found) {
-      setUnitPrice(String(found.benchmarkPrice));
-    }
+    updateForm({
+      commodityId: newCommodityId,
+      unitPrice: found ? String(found.benchmarkPrice) : unitPrice,
+    });
   };
 
   const handleUseOffer = (offer: OpenSupplyOffer) => {
     setSelectedOffer(offer);
-    setSelectedFarmerId(offer.farmerId);
     handleCommodityChange(offer.commodityId);
-    setQuantity(String(offer.quantity));
+    updateForm({ farmerId: offer.farmerId, quantity: String(offer.quantity) });
     document.getElementById('procurement-quantity')?.focus();
   };
 
@@ -141,6 +141,7 @@ export function ProcurementWorkspace({
       }
 
       setItems((prev) => [response.item, ...prev]);
+      clearForm();
       if (offerId !== null) {
         setBoughtOfferIds((prev) => [...prev, offerId]);
         setSelectedOffer(null);
@@ -277,7 +278,7 @@ export function ProcurementWorkspace({
                   <select
                     id="procurement-farmer"
                     value={selectedFarmerId}
-                    onChange={(e) => setSelectedFarmerId(Number(e.target.value))}
+                    onChange={(e) => updateForm({ farmerId: Number(e.target.value) })}
                     className="mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                   >
                     {initialWorkspace.farmers.map((farmer) => (
@@ -324,7 +325,7 @@ export function ProcurementWorkspace({
                     step="any"
                     required
                     value={quantity}
-                    onChange={(e) => setQuantity(e.target.value)}
+                    onChange={(e) => updateForm({ quantity: e.target.value })}
                     className="mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                   />
                 </div>
@@ -343,7 +344,7 @@ export function ProcurementWorkspace({
                     step="1"
                     required
                     value={unitPrice}
-                    onChange={(e) => setUnitPrice(e.target.value)}
+                    onChange={(e) => updateForm({ unitPrice: e.target.value })}
                     className="mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                   />
                 </div>

@@ -23,24 +23,32 @@ export interface DeliveryPassCardProps {
   readonly pass: DeliveryPassView;
 }
 
+/** Short Indonesian names of the delivery statuses. */
+export const DELIVERY_STATUS_LABELS: Record<DeliveryPassView['status'], string> = {
+  DRAFT: 'Disiapkan',
+  DISPATCHED: 'Dalam Pengiriman',
+  VERIFIED: 'Terverifikasi',
+  REJECTED: 'Ditolak',
+};
+
 const STATUS_BADGE: Record<
   DeliveryStatus,
   { readonly label: string; readonly className: string }
 > = {
   DRAFT: {
-    label: 'DRAFT — Persiapan Gudang',
+    label: 'Persiapan Gudang',
     className: 'bg-stone-100 text-stone-800 ring-stone-400/30',
   },
   DISPATCHED: {
-    label: 'DISPATCHED — Dalam Pengiriman',
+    label: 'Dalam Pengiriman',
     className: 'bg-amber-100 text-amber-900 ring-amber-500/30',
   },
   VERIFIED: {
-    label: 'VERIFIED — Diterima & Terverifikasi SPPG',
+    label: 'Diterima & Terverifikasi SPPG',
     className: 'bg-emerald-100 text-emerald-900 ring-emerald-500/30',
   },
   REJECTED: {
-    label: 'REJECTED — Ditolak / Revisi',
+    label: 'Ditolak Dapur SPPG',
     className: 'bg-red-100 text-red-900 ring-red-500/30',
   },
 };
@@ -193,6 +201,11 @@ export function DeliveryPassCard({ pass }: DeliveryPassCardProps) {
                     </td>
                     <td className="px-3.5 py-3 font-semibold text-stone-800">
                       {item.quantity} {item.unit}
+                      {item.receivedQuantity !== null && item.receivedQuantity !== item.quantity ? (
+                        <span className="block text-xs text-amber-800">
+                          diterima {item.receivedQuantity} {item.unit}
+                        </span>
+                      ) : null}
                     </td>
                     <td className="px-3.5 py-3 text-stone-700">
                       {formatRupiah(item.unitPrice)}/{item.unit}
@@ -212,6 +225,16 @@ export function DeliveryPassCard({ pass }: DeliveryPassCardProps) {
                     {formatRupiah(pass.totalValue)}
                   </td>
                 </tr>
+                {pass.receivedValue !== null && pass.receivedValue !== pass.totalValue ? (
+                  <tr className="border-t border-stone-200 bg-amber-50 font-bold text-amber-900">
+                    <td colSpan={3} className="px-3.5 py-3 text-right">
+                      Nilai Diterima Dapur SPPG
+                    </td>
+                    <td className="px-3.5 py-3 text-right text-base">
+                      {formatRupiah(pass.receivedValue)}
+                    </td>
+                  </tr>
+                ) : null}
               </tfoot>
             </table>
           </div>

@@ -17,6 +17,7 @@ import {
   Truck,
   XCircle,
 } from 'lucide-react';
+import { DELIVERY_STATUS_LABELS } from '@/components/delivery-pass-card';
 import { EvidencePhoto } from '@/components/evidence-photo';
 import { useSession } from '@/components/session-provider';
 import type { DeliveryPassView } from '@/lib/dispatch';
@@ -53,13 +54,6 @@ interface InspectionDraft {
 }
 
 const EMPTY_INSPECTION: InspectionDraft = { items: {}, receiverName: null, signOffNote: '' };
-
-const STATUS_LABEL: Record<DeliveryPassView['status'], string> = {
-  DRAFT: 'Disiapkan',
-  DISPATCHED: 'Dalam Pengiriman',
-  VERIFIED: 'Terverifikasi',
-  REJECTED: 'Ditolak',
-};
 
 /**
  * Mobile-first SPPG Central Kitchen receiving screen featuring an in-browser
@@ -474,7 +468,7 @@ export function SppgReceivingWorkspace({
                                 : 'bg-emerald-100 text-emerald-900',
                           )}
                         >
-                          {STATUS_LABEL[delivery.status]}
+                          {DELIVERY_STATUS_LABELS[delivery.status]}
                         </span>
                       </div>
                       <p className="mt-1 text-xs font-medium text-stone-700">
