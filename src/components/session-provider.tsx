@@ -7,8 +7,6 @@ import {
   canPerformAction,
   getNavigationItemsForRole,
   getPersonaByRole,
-  loadStoredRole,
-  saveStoredRole,
   type DemoPersona,
   type NavItem,
   type RoleAction,
@@ -30,29 +28,31 @@ const SessionContext = createContext<SessionContextValue | null>(null);
 /** Props accepted by `SessionProvider`. */
 export interface SessionProviderProps {
   readonly children: React.ReactNode;
+  /** Role resolved on the server from the session cookie. */
   readonly initialRole?: UserRole;
+  /** Persists the new role in the server session. */
+  readonly onRoleChange?: (nextRole: UserRole) => Promise<void>;
 }
 
 /**
- * Provides role-based persona state across the application and synchronizes
- * changes with `window.localStorage` for seamless field testing.
+ * Shares the active persona with client components. The server session is the
+ * authority; this copy only decides what the interface offers.
  */
 export function SessionProvider({
   children,
   initialRole = DEFAULT_ROLE,
+  onRoleChange,
 }: SessionProviderProps) {
-  const [role, setRoleState] = useState<UserRole>(() =>
-    typeof window !== 'undefined'
-      ? loadStoredRole(window.localStorage, initialRole)
-      : initialRole,
-  );
+  const [role, setRoleState] = useState<UserRole>(initialRole);
 
-  const setRole = useCallback((nextRole: UserRole) => {
-    setRoleState(nextRole);
-    if (typeof window !== 'undefined') {
-      saveStoredRole(nextRole, window.localStorage);
-    }
-  }, []);
+  const setRole = useCallback(
+    (nextRole: UserRole) => {
+      setRoleState(nextRole);
+      // Setting the cookie in a Server Action also re-renders the current page.
+      onRoleChange?.(nextRole).catch(() => setRoleState(role));
+    },
+    [onRoleChange, role],
+  );
 
   const canPerform = useCallback(
     (action: RoleAction) => canPerformAction(role, action),

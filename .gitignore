@@ -45,3 +45,12 @@ next-env.d.ts
 *.db-shm
 *.db-wal
 
+!.env.example
+
+# uploaded evidence photos
+/uploads
+
+# playwright
+/test-results/
+/playwright-report/
+/.e2e/

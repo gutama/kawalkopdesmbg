@@ -1,55 +1,61 @@
 'use server';
 
 import { revalidatePath } from 'next/cache';
-import { getDatabase } from '@/db/client';
+import { getAppDatabase } from '@/lib/app-database';
 import {
   createDeliveryDispatch,
+  dispatchProcurementPool,
   type CreateDeliveryDispatchRequest,
   type CreateDeliveryDispatchResult,
+  type DispatchProcurementPoolRequest,
 } from '@/lib/dispatch';
 import {
-  ensureInitializedDatabase,
-  getCooperativeProcurementWorkspace,
   recordFarmerProcurement,
-  type CooperativeProcurementWorkspace,
   type RecordFarmerProcurementRequest,
   type RecordFarmerProcurementResult,
 } from '@/lib/procurement-service';
+import { getServerPersona } from '@/lib/server-session';
 
-/** Server Action to fetch the cooperative procurement workspace from SQLite. */
-export async function loadCooperativeWorkspaceAction(
-  cooperativeId: number = 1,
-): Promise<CooperativeProcurementWorkspace> {
-  const db = getDatabase();
-  ensureInitializedDatabase(db);
-  return getCooperativeProcurementWorkspace(db, cooperativeId);
-}
+// `role` and `cooperativeId` in these requests are always replaced with the
+// session's own, so the browser cannot act for another role or cooperative.
+// 0 never matches a real cooperative.
 
-/** Server Action to record a local farmer produce procurement entry and revalidate `/koperasi`. */
+/** Records a purchase from a member farmer. */
 export async function recordFarmerProcurementAction(
   request: RecordFarmerProcurementRequest,
 ): Promise<RecordFarmerProcurementResult> {
-  const db = getDatabase();
-  ensureInitializedDatabase(db);
-  const result = recordFarmerProcurement(db, request);
+  const { role, cooperativeId = 0 } = await getServerPersona();
+  const result = recordFarmerProcurement(getAppDatabase(), { ...request, role, cooperativeId });
   if (result.success) {
     revalidatePath('/koperasi');
-    revalidatePath('/');
   }
   return result;
 }
 
-/** Server Action to create a cooperative delivery dispatch order and generate its QR pass. */
+/** Creates a dispatch order and its QR pass. */
 export async function createDeliveryDispatchAction(
   request: CreateDeliveryDispatchRequest,
 ): Promise<CreateDeliveryDispatchResult> {
-  const db = getDatabase();
-  ensureInitializedDatabase(db);
-  const result = await createDeliveryDispatch(db, request);
+  const { role, cooperativeId = 0 } = await getServerPersona();
+  const result = await createDeliveryDispatch(getAppDatabase(), { ...request, role, cooperativeId });
   if (result.success) {
     revalidatePath('/koperasi');
-    revalidatePath('/sppg');
-    revalidatePath('/');
+  }
+  return result;
+}
+
+/** Sends the recorded procurement pool to a kitchen. */
+export async function dispatchProcurementPoolAction(
+  request: DispatchProcurementPoolRequest,
+): Promise<CreateDeliveryDispatchResult> {
+  const { role, cooperativeId = 0 } = await getServerPersona();
+  const result = await dispatchProcurementPool(getAppDatabase(), {
+    ...request,
+    role,
+    cooperativeId,
+  });
+  if (result.success) {
+    revalidatePath('/koperasi');
   }
   return result;
 }

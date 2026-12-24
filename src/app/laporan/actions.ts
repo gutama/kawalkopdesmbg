@@ -1,8 +1,7 @@
 'use server';
 
-import { revalidatePath } from 'next/cache';
-import { getDatabase } from '@/db/client';
-import { ensureInitializedDatabase } from '@/lib/procurement-service';
+import { getAppDatabase } from '@/lib/app-database';
+import { getServerPersona } from '@/lib/server-session';
 import {
   getPublicWhistleblowerSnapshot,
   submitCommunityReport,
@@ -10,52 +9,32 @@ import {
   type PublicWhistleblowerSnapshot,
   type SubmitCommunityReportInput,
   type TriageCommunityReportInput,
-  type WhistleblowerFilter,
   type WhistleblowerMutationResult,
 } from '@/lib/whistleblower';
 
-/**
- * Server Action to initialize the SQLite database (auto-migrate and auto-seed)
- * and return the privacy-safe Public Whistleblower Snapshot.
- */
-export async function loadPublicWhistleblowerSnapshotAction(
-  filter?: WhistleblowerFilter,
-): Promise<PublicWhistleblowerSnapshot> {
-  const db = getDatabase();
-  ensureInitializedDatabase(db);
-  return getPublicWhistleblowerSnapshot(db, filter);
+/** Loads the privacy-safe public report board. */
+export async function loadPublicWhistleblowerSnapshotAction(): Promise<PublicWhistleblowerSnapshot> {
+  return getPublicWhistleblowerSnapshot(getAppDatabase());
 }
 
-/**
- * Server Action to submit a new community whistleblower or feedback report
- * and revalidate affected routes.
- */
+/** Submits a community report. */
 export async function submitCommunityReportAction(
   input: SubmitCommunityReportInput,
 ): Promise<WhistleblowerMutationResult> {
-  const db = getDatabase();
-  ensureInitializedDatabase(db);
-  const result = submitCommunityReport(db, input);
-  if (result.success) {
-    revalidatePath('/laporan');
-    revalidatePath('/');
-  }
-  return result;
+  const { role } = await getServerPersona();
+  return submitCommunityReport(getAppDatabase(), { ...input, role });
 }
 
-/**
- * Server Action for Koperasi Admin or SPPG Staff to triage a community report
- * (`DITINDAKLANJUTI` or `SELESAI`) and record an official response note.
- */
+/** Records an official follow-up, signed with the session's own identity. */
 export async function triageCommunityReportAction(
   input: TriageCommunityReportInput,
 ): Promise<WhistleblowerMutationResult> {
-  const db = getDatabase();
-  ensureInitializedDatabase(db);
-  const result = triageCommunityReport(db, input);
-  if (result.success) {
-    revalidatePath('/laporan');
-    revalidatePath('/');
-  }
-  return result;
+  const persona = await getServerPersona();
+  return triageCommunityReport(getAppDatabase(), {
+    ...input,
+    role: persona.role,
+    respondedBy: `${persona.name} (${persona.organization})`,
+    actorCooperativeId: persona.cooperativeId,
+    actorKitchenId: persona.kitchenId,
+  });
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -10,24 +10,26 @@ import {
   ChefHat,
   ClipboardCheck,
   FileCheck2,
-  ImagePlus,
   Lock,
   QrCode,
   Search,
   ShieldCheck,
   Truck,
-  UserCheck,
+  XCircle,
 } from 'lucide-react';
+import { DELIVERY_STATUS_LABELS } from '@/components/delivery-pass-card';
+import { EvidencePhoto } from '@/components/evidence-photo';
 import { useSession } from '@/components/session-provider';
 import type { DeliveryPassView } from '@/lib/dispatch';
 import { formatRupiah } from '@/lib/procurement';
-import {
-  evaluateItemInspection,
-  type CompleteDeliveryVerificationRequest,
-  type CompleteDeliveryVerificationResult,
-  type DeliveryLookupResult,
-  type ItemInspectionInput,
+import { compressPhoto, dataUrlSizeKb } from '@/lib/photo-compress';
+import type {
+  CompleteDeliveryVerificationRequest,
+  CompleteDeliveryVerificationResult,
+  DeliveryLookupResult,
 } from '@/lib/receiving';
+import { evaluateItemInspection, type ItemInspectionInput } from '@/lib/receiving-checklist';
+import { CONNECTION_LOST_MESSAGE, useDraft } from '@/lib/use-draft';
 import { cn } from '@/lib/utils';
 
 /** Props for the SppgReceivingWorkspace component. */
@@ -39,8 +41,19 @@ export interface SppgReceivingWorkspaceProps {
   ) => Promise<CompleteDeliveryVerificationResult>;
 }
 
-const SIMULATED_POD_PHOTO_DATA =
-  'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wCEAAkGBxISEhUSEhIVFhUVFRUVFRUVFRUVFRUWFxUWFxUVFRUYHSggGBolHRUVITEhJSkrLi4uFx8zODMtNygtLisBCgoKDg0OGhAQGi0dHR0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLf/AABEIAJ8BPgMBIgACEQEDEQH/xAAbAAACAwEBAQAAAAAAAAAAAAAEBQIDBgEAB//EADkQAAIBAgQDBgQFAwUBAAAAAAECAwQRAAUSITFBUQYTImFxgZEyobHB0fBCUmLhFBUjM3LxB//EABkBAAMBAQEAAAAAAAAAAAAAAAECAwQABP/EACURAAMAAgICAgIDAQAAAAAAAAABAgMRITEEEkFRYRNxIjKB/9oADAMBAAIRAxEAPwD9Y0UUUAFFFFABRRRQAUUUUAf/2Q==';
+interface ItemInspectionState {
+  readonly checked: boolean;
+  readonly receivedQuantity: string;
+}
+
+/** Everything typed during an inspection. The photo is too large to keep as a draft. */
+interface InspectionDraft {
+  readonly items: Readonly<Record<number, ItemInspectionState>>;
+  readonly receiverName: string | null;
+  readonly signOffNote: string;
+}
+
+const EMPTY_INSPECTION: InspectionDraft = { items: {}, receiverName: null, signOffNote: '' };
 
 /**
  * Mobile-first SPPG Central Kitchen receiving screen featuring an in-browser
@@ -53,34 +66,27 @@ export function SppgReceivingWorkspace({
   onLookupToken,
   onVerifyDelivery,
 }: SppgReceivingWorkspaceProps) {
-  const { role, persona, setRole, canPerform } = useSession();
+  const { role, persona } = useSession();
 
   const [deliveries, setDeliveries] = useState<readonly DeliveryPassView[]>(
     initialDeliveries,
   );
-  const defaultActive =
-    initialDeliveries.find((d) => d.status === 'DISPATCHED') ??
-    initialDeliveries[0] ??
-    null;
-
-  const [activeDelivery, setActiveDelivery] = useState<DeliveryPassView | null>(
-    defaultActive,
-  );
-  const [tokenInput, setTokenInput] = useState<string>(defaultActive?.qrToken ?? '');
+  const [activeDelivery, setActiveDelivery] = useState<DeliveryPassView | null>(null);
+  const [tokenInput, setTokenInput] = useState<string>('');
+  const [queueHint, setQueueHint] = useState<string | null>(null);
   const [cameraOpen, setCameraOpen] = useState<boolean>(false);
   const [cameraNotice, setCameraNotice] = useState<string | null>(null);
   const [lookupError, setLookupError] = useState<string | null>(null);
   const [isSearching, setIsSearching] = useState<boolean>(false);
 
-  // Proof-of-Delivery Photo & Digital Sign-off state
-  const [receiverName, setReceiverName] = useState<string>(
-    `${persona.name} (${persona.organization})`,
+  const [draft, updateDraft, clearDraft] = useDraft<InspectionDraft>(
+    `inspection:${activeDelivery?.id ?? 'none'}`,
+    EMPTY_INSPECTION,
   );
-  const [signOffNote, setSignOffNote] = useState<string>(
-    'Komoditas segar, bersih, dan sesuai timbangan Dapur SPPG.',
-  );
+  const receiverName = draft.receiverName ?? `${persona.name} (${persona.organization})`;
+
   const [photoData, setPhotoData] = useState<string>('');
-  const [photoLabel, setPhotoLabel] = useState<string>('');
+  const [photoError, setPhotoError] = useState<string | null>(null);
   const [digitalSignatureConfirmed, setDigitalSignatureConfirmed] =
     useState<boolean>(false);
   const [isVerifying, setIsVerifying] = useState<boolean>(false);
@@ -89,41 +95,52 @@ export function SppgReceivingWorkspace({
     readonly message: string;
   } | null>(null);
 
+  const tokenInputRef = useRef<HTMLInputElement | null>(null);
   const scannerRegionId = 'sppg-qr-reader-region';
   const scannerRef = useRef<{ stop?: () => Promise<void> } | null>(null);
 
-  const [inspectionMap, setInspectionMap] = useState<
-    Record<number, { readonly checked: boolean; readonly receivedQuantity: string }>
-  >(() => {
-    const initial: Record<
-      number,
-      { readonly checked: boolean; readonly receivedQuantity: string }
-    > = {};
-    if (defaultActive) {
-      for (const item of defaultActive.items) {
-        initial[item.id] = {
-          checked: defaultActive.status === 'VERIFIED',
-          receivedQuantity: String(item.quantity),
-        };
-      }
+  const getItemState = (item: DeliveryPassView['items'][number]): ItemInspectionState => {
+    if (activeDelivery?.status !== 'DISPATCHED') {
+      return { checked: true, receivedQuantity: String(item.receivedQuantity ?? item.quantity) };
     }
-    return initial;
-  });
-
-  const resetChecklistForDelivery = (delivery: DeliveryPassView) => {
-    const nextMap: Record<
-      number,
-      { readonly checked: boolean; readonly receivedQuantity: string }
-    > = {};
-    for (const item of delivery.items) {
-      nextMap[item.id] = {
-        checked: delivery.status === 'VERIFIED',
-        receivedQuantity: String(item.quantity),
-      };
-    }
-    setInspectionMap(nextMap);
-    setVerifyFeedback(null);
+    return draft.items[item.id] ?? { checked: false, receivedQuantity: String(item.quantity) };
   };
+
+  const openDelivery = (delivery: DeliveryPassView | null) => {
+    setActiveDelivery(delivery);
+    setQueueHint(null);
+    setLookupError(null);
+    setVerifyFeedback(null);
+    setPhotoData('');
+    setPhotoError(null);
+    setDigitalSignatureConfirmed(false);
+  };
+
+  const lookupToken = async (rawToken: string) => {
+    if (!onLookupToken) {
+      return;
+    }
+    setLookupError(null);
+    setIsSearching(true);
+    try {
+      const response = await onLookupToken(rawToken);
+      if (response.success) {
+        openDelivery(response.delivery);
+        setTokenInput(response.delivery.qrToken);
+      } else {
+        setLookupError(response.error);
+      }
+    } catch {
+      setLookupError(CONNECTION_LOST_MESSAGE);
+    } finally {
+      setIsSearching(false);
+    }
+  };
+  // The scanner keeps its first callback, so give it a ref to the latest one.
+  const lookupTokenRef = useRef(lookupToken);
+  useEffect(() => {
+    lookupTokenRef.current = lookupToken;
+  });
 
   useEffect(() => {
     if (!cameraOpen) {
@@ -151,16 +168,10 @@ export function SppgReceivingWorkspace({
         await scanner.start(
           { facingMode: 'environment' },
           { fps: 10, qrbox: { width: 220, height: 220 } },
-          async (decodedText) => {
+          (decodedText) => {
             setTokenInput(decodedText);
             setCameraOpen(false);
-            if (onLookupToken) {
-              const res = await onLookupToken(decodedText);
-              if (res.success) {
-                setActiveDelivery(res.delivery);
-                resetChecklistForDelivery(res.delivery);
-              }
-            }
+            void lookupTokenRef.current(decodedText);
           },
           () => {
             // Ignore frame scan misses
@@ -183,91 +194,64 @@ export function SppgReceivingWorkspace({
         void scannerRef.current.stop().catch(() => {});
       }
     };
-  }, [cameraOpen, onLookupToken]);
+  }, [cameraOpen]);
 
-  const handleManualLookup = async (event: React.FormEvent<HTMLFormElement>) => {
+  const handleManualLookup = (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setLookupError(null);
-
-    if (!onLookupToken) {
-      return;
-    }
-
-    setIsSearching(true);
-    try {
-      const response = await onLookupToken(tokenInput);
-      if (!response.success) {
-        setLookupError(response.error);
-        return;
-      }
-      setActiveDelivery(response.delivery);
-      setTokenInput(response.delivery.qrToken);
-      resetChecklistForDelivery(response.delivery);
-    } finally {
-      setIsSearching(false);
-    }
+    void lookupToken(tokenInput);
   };
 
   const handleSelectDelivery = (delivery: DeliveryPassView) => {
-    setLookupError(null);
-    setActiveDelivery(delivery);
-    setTokenInput(delivery.qrToken);
-    resetChecklistForDelivery(delivery);
+    if (delivery.status !== 'DISPATCHED') {
+      openDelivery(delivery);
+      setTokenInput('');
+      return;
+    }
+    if (activeDelivery?.id !== delivery.id) {
+      openDelivery(null);
+      setTokenInput('');
+      setQueueHint(
+        `Pengiriman #${delivery.id}: pindai QR atau masukkan token dari Surat Jalan yang dibawa pengemudi untuk mulai memeriksa.`,
+      );
+    }
+    tokenInputRef.current?.focus();
   };
 
-  const handleToggleItemCheck = (itemId: number, checked: boolean) => {
-    setInspectionMap((prev) => ({
-      ...prev,
-      [itemId]: {
-        checked,
-        receivedQuantity: prev[itemId]?.receivedQuantity ?? '0',
-      },
-    }));
+  const updateItem = (
+    item: DeliveryPassView['items'][number],
+    changes: Partial<ItemInspectionState>,
+  ) => {
+    updateDraft({ items: { ...draft.items, [item.id]: { ...getItemState(item), ...changes } } });
   };
 
-  const handleQuantityChange = (itemId: number, receivedQuantity: string) => {
-    setInspectionMap((prev) => ({
-      ...prev,
-      [itemId]: {
-        checked: prev[itemId]?.checked ?? false,
-        receivedQuantity,
-      },
-    }));
-  };
-
-  const handleFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
-    setPhotoData(`data:image/jpeg;base64,compressed_${file.name}`);
-    setPhotoLabel(
-      `Foto Bukti Terima siap diunggah (Terkompresi Hemat Kuota: ${file.name})`,
-    );
+    setPhotoError(null);
+    try {
+      setPhotoData(await compressPhoto(file));
+    } catch {
+      setPhotoData('');
+      setPhotoError('Foto tidak terbaca. Yuk ambil ulang fotonya sekali lagi.');
+    }
   };
 
-  const handleAttachSimulatedPhoto = () => {
-    setPhotoData(SIMULATED_POD_PHOTO_DATA);
-    setPhotoLabel(
-      'Foto Bukti Terima siap diunggah (Terkompresi Hemat Kuota ~28 KB)',
-    );
-  };
-
-  const checklistItems: readonly ItemInspectionInput[] = useMemo(() => {
-    if (!activeDelivery) return [];
-    return activeDelivery.items.map((item) => {
-      const state = inspectionMap[item.id];
+  const checklistItems: readonly ItemInspectionInput[] = (activeDelivery?.items ?? []).map(
+    (item) => {
+      const state = getItemState(item);
       return {
         itemId: item.id,
         commodityName: item.commodityName,
         unit: item.unit,
         dispatchedQuantity: item.quantity,
-        receivedQuantity: Number(state?.receivedQuantity ?? item.quantity),
-        checked: Boolean(state?.checked),
+        receivedQuantity:
+          state.receivedQuantity.trim() === '' ? Number.NaN : Number(state.receivedQuantity),
+        checked: state.checked,
       };
-    });
-  }, [activeDelivery, inspectionMap]);
+    },
+  );
 
-  const handleVerifySubmit = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  const submitInspection = async (decision: 'ACCEPT' | 'REJECT') => {
     setVerifyFeedback(null);
 
     if (!activeDelivery || !onVerifyDelivery) {
@@ -287,11 +271,18 @@ export function SppgReceivingWorkspace({
     try {
       const result = await onVerifyDelivery({
         role,
+        kitchenId: activeDelivery.kitchenId,
         deliveryId: activeDelivery.id,
+        qrToken: activeDelivery.qrToken,
+        decision,
         receiverName,
-        signOffNote,
+        signOffNote: draft.signOffNote,
         photoData,
-        inspectionItems: checklistItems,
+        inspectionItems: checklistItems.map(({ itemId, receivedQuantity, checked }) => ({
+          itemId,
+          receivedQuantity,
+          checked,
+        })),
       });
 
       if (!result.success) {
@@ -299,22 +290,20 @@ export function SppgReceivingWorkspace({
         return;
       }
 
+      clearDraft();
       setActiveDelivery(result.delivery);
       setDeliveries((prev) =>
         prev.map((d) => (d.id === result.delivery.id ? result.delivery : d)),
       );
-      setVerifyFeedback({
-        type: 'success',
-        message:
-          'Pengiriman berhasil diverifikasi! Berita Acara Serah Terima Digital telah diterbitkan secara permanen.',
-      });
+    } catch {
+      setVerifyFeedback({ type: 'error', message: CONNECTION_LOST_MESSAGE });
     } finally {
       setIsVerifying(false);
     }
   };
 
   const checkedCount = checklistItems.filter((item) => item.checked).length;
-  const canVerify = canPerform('VERIFY_DELIVERY');
+  const isRejected = activeDelivery?.status === 'REJECTED';
 
   return (
     <div className="space-y-8">
@@ -335,35 +324,6 @@ export function SppgReceivingWorkspace({
         </div>
       </section>
 
-      {/* Role Guard */}
-      {!canVerify ? (
-        <section className="rounded-2xl border border-amber-300 bg-amber-50 p-6 text-stone-900 shadow-xs">
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-amber-900">
-                <UserCheck className="h-5 w-5 shrink-0" aria-hidden="true" />
-                <h2 className="text-base font-bold">
-                  Aktifkan Peran Petugas Dapur SPPG untuk Verifikasi Penerimaan
-                </h2>
-              </div>
-              <p className="text-sm text-stone-700">
-                Saat ini Anda menggunakan peran <span className="font-semibold">{role}</span>.
-                Beralihlah ke peran Petugas Dapur SPPG untuk memindai QR Surat Jalan dan
-                memeriksa barang masuk.
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setRole('SPPG_STAFF')}
-              className="inline-flex min-h-12 shrink-0 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-5 py-3 text-sm font-bold text-white shadow-xs transition-colors hover:bg-emerald-800"
-            >
-              Beralih ke Peran Petugas Dapur SPPG
-            </button>
-          </div>
-        </section>
-      ) : (
-        <>
           {/* QR Camera Scanner & Manual Token Fallback Section */}
           <section className="grid grid-cols-1 gap-6 lg:grid-cols-3">
             <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-xs lg:col-span-2">
@@ -433,10 +393,11 @@ export function SppgReceivingWorkspace({
                 <div className="flex flex-col gap-2 sm:flex-row">
                   <input
                     id="sppg-token-input"
+                    ref={tokenInputRef}
                     type="text"
                     value={tokenInput}
                     onChange={(e) => setTokenInput(e.target.value)}
-                    placeholder="Contoh: mbg_sbg_20261016_dispatch_9c8b7a6f5e4d3c2b1a0f9e"
+                    placeholder="Contoh: mbg_coop1_20261224_..."
                     className="block min-h-12 flex-1 rounded-xl border border-stone-300 bg-white px-4 py-2.5 font-mono text-xs text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20 sm:text-sm"
                   />
                   <button
@@ -448,6 +409,12 @@ export function SppgReceivingWorkspace({
                     <span>{isSearching ? 'Mencari...' : 'Cari Surat Jalan'}</span>
                   </button>
                 </div>
+
+                {queueHint ? (
+                  <p role="status" className="text-xs font-semibold text-amber-800">
+                    {queueHint}
+                  </p>
+                ) : null}
 
                 {lookupError ? (
                   <p role="alert" className="text-xs font-semibold text-red-700">
@@ -466,10 +433,13 @@ export function SppgReceivingWorkspace({
                 </h3>
               </div>
               <p className="mt-1 text-xs text-stone-600">
-                Ketuk salah satu pengiriman untuk langsung memuat pemeriksaan:
+                Pengiriman dibuka dengan QR pengemudi. Ketuk yang sudah selesai untuk melihat tanda terima.
               </p>
 
-              <div className="mt-4 space-y-2.5">
+              <div className="mt-4 max-h-96 space-y-2.5 overflow-y-auto">
+                {deliveries.length === 0 ? (
+                  <p className="text-xs text-stone-500">Belum ada pengiriman masuk.</p>
+                ) : null}
                 {deliveries.map((delivery) => {
                   const isSelected = activeDelivery?.id === delivery.id;
                   return (
@@ -493,17 +463,19 @@ export function SppgReceivingWorkspace({
                             'rounded-full px-2 py-0.5 text-[10px] font-bold',
                             delivery.status === 'DISPATCHED'
                               ? 'bg-amber-100 text-amber-900'
-                              : 'bg-emerald-100 text-emerald-900',
+                              : delivery.status === 'REJECTED'
+                                ? 'bg-red-100 text-red-900'
+                                : 'bg-emerald-100 text-emerald-900',
                           )}
                         >
-                          {delivery.status}
+                          {DELIVERY_STATUS_LABELS[delivery.status]}
                         </span>
                       </div>
                       <p className="mt-1 text-xs font-medium text-stone-700">
                         {delivery.cooperativeName}
                       </p>
-                      <p className="mt-0.5 truncate font-mono text-[11px] text-stone-500">
-                        {delivery.qrToken}
+                      <p className="mt-0.5 text-[11px] text-stone-500">
+                        {delivery.items.length} komoditas • {formatRupiah(delivery.totalValue)}
                       </p>
                     </button>
                   );
@@ -543,10 +515,7 @@ export function SppgReceivingWorkspace({
 
               <div className="mt-5 space-y-4">
                 {activeDelivery.items.map((item) => {
-                  const state = inspectionMap[item.id] ?? {
-                    checked: false,
-                    receivedQuantity: String(item.quantity),
-                  };
+                  const state = getItemState(item);
                   const numericReceived = Number(state.receivedQuantity);
                   const inspectionEval = evaluateItemInspection(
                     item.quantity,
@@ -567,10 +536,10 @@ export function SppgReceivingWorkspace({
                         <input
                           id={`inspect-check-${item.id}`}
                           type="checkbox"
-                          disabled={activeDelivery.status === 'VERIFIED'}
+                          disabled={activeDelivery.status !== 'DISPATCHED'}
                           checked={state.checked}
                           onChange={(e) =>
-                            handleToggleItemCheck(item.id, e.target.checked)
+                            updateItem(item, { checked: e.target.checked })
                           }
                           aria-label={`Periksa ${item.commodityName}`}
                           className="mt-1 h-5 w-5 rounded border-stone-300 text-emerald-700 focus:ring-emerald-600"
@@ -604,12 +573,12 @@ export function SppgReceivingWorkspace({
                           type="number"
                           min="0"
                           step="any"
-                          disabled={activeDelivery.status === 'VERIFIED'}
+                          disabled={activeDelivery.status !== 'DISPATCHED'}
                           value={state.receivedQuantity}
                           onChange={(e) =>
-                            handleQuantityChange(item.id, e.target.value)
+                            updateItem(item, { receivedQuantity: e.target.value })
                           }
-                          className="mt-1 block min-h-11 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-sm font-semibold text-stone-900 disabled:bg-stone-100"
+                          className="mt-1 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-sm font-semibold text-stone-900 disabled:bg-stone-100"
                         />
                       </div>
 
@@ -648,26 +617,37 @@ export function SppgReceivingWorkspace({
               </div>
 
               {/* Proof-of-Delivery Photo Capture & Digital Sign-Off OR Immutable Confirmation Receipt */}
-              {activeDelivery.status === 'VERIFIED' ? (
+              {activeDelivery.status !== 'DISPATCHED' ? (
                 <div
                   role="region"
-                  aria-label="Berita Acara Serah Terima Digital Terverifikasi"
-                  className="mt-6 rounded-2xl border-2 border-emerald-600/40 bg-emerald-50/70 p-6"
+                  aria-label={isRejected ? 'Berita Acara Penolakan' : 'Berita Acara Serah Terima'}
+                  className={cn(
+                    'mt-6 rounded-2xl border-2 p-6',
+                    isRejected
+                      ? 'border-red-600/40 bg-red-50/70'
+                      : 'border-emerald-600/40 bg-emerald-50/70',
+                  )}
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-emerald-950">
-                      <ShieldCheck className="h-6 w-6 text-emerald-700" aria-hidden="true" />
+                      {isRejected ? (
+                        <XCircle className="h-6 w-6 text-red-700" aria-hidden="true" />
+                      ) : (
+                        <ShieldCheck className="h-6 w-6 text-emerald-700" aria-hidden="true" />
+                      )}
                       <h3 className="text-lg font-bold">
-                        Berita Acara Serah Terima Digital Terverifikasi
+                        {isRejected
+                          ? 'Berita Acara Penolakan Pengiriman'
+                          : 'Berita Acara Serah Terima Digital Terverifikasi'}
                       </h3>
                     </div>
-                    <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-700 px-3 py-1 text-xs font-bold text-white">
+                    <span className="inline-flex items-center gap-1.5 rounded-full bg-stone-800 px-3 py-1 text-xs font-bold text-white">
                       <Lock className="h-3.5 w-3.5" aria-hidden="true" />
-                      TERVERIFIKASI PERMANEN
+                      TERCATAT PERMANEN
                     </span>
                   </div>
 
-                  <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-3">
+                  <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2">
                     <div className="rounded-xl bg-white p-3.5 ring-1 ring-emerald-900/10">
                       <p className="text-xs font-medium text-stone-500">
                         Petugas Penerima SPPG
@@ -678,18 +658,10 @@ export function SppgReceivingWorkspace({
                     </div>
                     <div className="rounded-xl bg-white p-3.5 ring-1 ring-emerald-900/10">
                       <p className="text-xs font-medium text-stone-500">
-                        Bukti Foto Terkompresi
-                      </p>
-                      <p className="mt-1 truncate font-mono text-xs font-semibold text-emerald-800">
-                        {activeDelivery.photoPath}
-                      </p>
-                    </div>
-                    <div className="rounded-xl bg-white p-3.5 ring-1 ring-emerald-900/10">
-                      <p className="text-xs font-medium text-stone-500">
                         Total Nilai Diterima
                       </p>
                       <p className="mt-1 text-base font-bold text-emerald-800">
-                        {formatRupiah(activeDelivery.totalValue)}
+                        {formatRupiah(activeDelivery.receivedValue ?? 0)}
                       </p>
                     </div>
                   </div>
@@ -702,10 +674,22 @@ export function SppgReceivingWorkspace({
                       {activeDelivery.signOffNote}
                     </div>
                   ) : null}
+
+                  {activeDelivery.photoPath ? (
+                    <div className="mt-4">
+                      <EvidencePhoto
+                        src={activeDelivery.photoPath}
+                        alt={`Foto bukti pengiriman #${activeDelivery.id}`}
+                      />
+                    </div>
+                  ) : null}
                 </div>
               ) : (
                 <form
-                  onSubmit={handleVerifySubmit}
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void submitInspection('ACCEPT');
+                  }}
                   className="mt-6 space-y-5 border-t border-stone-200 pt-6"
                 >
                   <div className="flex items-center gap-2.5">
@@ -731,7 +715,7 @@ export function SppgReceivingWorkspace({
                       >
                         Foto Fisik Komoditas Diterima
                       </label>
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div>
                         <input
                           id="pod-photo-upload"
                           type="file"
@@ -740,19 +724,19 @@ export function SppgReceivingWorkspace({
                           onChange={handleFileUpload}
                           className="block w-full text-xs text-stone-600 file:mr-3 file:rounded-lg file:border-0 file:bg-emerald-100 file:px-3 file:py-2 file:text-xs file:font-bold file:text-emerald-900 hover:file:bg-emerald-200"
                         />
-                        <button
-                          type="button"
-                          onClick={handleAttachSimulatedPhoto}
-                          className="inline-flex min-h-11 items-center gap-1.5 rounded-xl border border-emerald-600/40 bg-white px-3.5 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-50"
-                        >
-                          <ImagePlus className="h-4 w-4" aria-hidden="true" />
-                          <span>Lampirkan Foto Bukti Komoditas</span>
-                        </button>
                       </div>
-                      {photoLabel ? (
-                        <p className="text-xs font-semibold text-emerald-800">
-                          {photoLabel}
+                      {photoError ? (
+                        <p role="alert" className="text-xs font-semibold text-red-700">
+                          {photoError}
                         </p>
+                      ) : null}
+                      {photoData ? (
+                        <>
+                          <EvidencePhoto src={photoData} alt="Pratinjau foto bukti terima" />
+                          <p className="text-xs font-semibold text-emerald-800">
+                            Foto siap diunggah ({dataUrlSizeKb(photoData)} KB setelah dikompresi)
+                          </p>
+                        </>
                       ) : null}
                     </div>
 
@@ -769,8 +753,8 @@ export function SppgReceivingWorkspace({
                           type="text"
                           required
                           value={receiverName}
-                          onChange={(e) => setReceiverName(e.target.value)}
-                          className="mt-1 block min-h-11 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-sm text-stone-900"
+                          onChange={(e) => updateDraft({ receiverName: e.target.value })}
+                          className="mt-1 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-sm text-stone-900"
                         />
                       </div>
 
@@ -784,9 +768,10 @@ export function SppgReceivingWorkspace({
                         <input
                           id="pod-signoff-note"
                           type="text"
-                          value={signOffNote}
-                          onChange={(e) => setSignOffNote(e.target.value)}
-                          className="mt-1 block min-h-11 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-sm text-stone-900"
+                          value={draft.signOffNote}
+                          placeholder="Contoh: segar dan sesuai timbangan. Wajib diisi jika ditolak."
+                          onChange={(e) => updateDraft({ signOffNote: e.target.value })}
+                          className="mt-1 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-sm text-stone-900"
                         />
                       </div>
                     </div>
@@ -829,7 +814,16 @@ export function SppgReceivingWorkspace({
                     </div>
                   ) : null}
 
-                  <div className="flex justify-end">
+                  <div className="flex flex-col gap-3 sm:flex-row sm:justify-end">
+                    <button
+                      type="button"
+                      disabled={isVerifying}
+                      onClick={() => void submitInspection('REJECT')}
+                      className="inline-flex min-h-12 w-full items-center justify-center gap-2 rounded-xl border border-red-300 bg-white px-6 py-3 text-sm font-bold text-red-700 transition-colors hover:bg-red-50 disabled:opacity-60 sm:w-auto"
+                    >
+                      <XCircle className="h-4 w-4" aria-hidden="true" />
+                      <span>Tolak Seluruh Pengiriman</span>
+                    </button>
                     <button
                       type="submit"
                       disabled={isVerifying}
@@ -847,8 +841,6 @@ export function SppgReceivingWorkspace({
               )}
             </section>
           ) : null}
-        </>
-      )}
     </div>
   );
 }

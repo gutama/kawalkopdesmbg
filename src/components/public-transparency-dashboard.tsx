@@ -21,15 +21,19 @@ import {
   Scale,
   Search,
   ShieldCheck,
+  TriangleAlert,
   Truck,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
+import { EvidencePhoto } from '@/components/evidence-photo';
+import { formatWib } from '@/lib/dates';
 import { formatRupiah } from '@/lib/procurement';
 import {
-  DEFAULT_PUBLIC_TRANSPARENCY_SNAPSHOT,
   filterPublicTransparencySnapshot,
   type PublicDeliveryRecord,
+  type PublicDeliveryStatus,
   type PublicTransparencyFilter,
   type PublicTransparencySnapshot,
 } from '@/lib/transparency';
@@ -37,37 +41,24 @@ import { cn } from '@/lib/utils';
 
 /** Props for the PublicTransparencyDashboard component. */
 export interface PublicTransparencyDashboardProps {
-  readonly initialSnapshot?: PublicTransparencySnapshot;
+  readonly initialSnapshot: PublicTransparencySnapshot;
   readonly onRefreshSnapshot?: () => Promise<PublicTransparencySnapshot>;
 }
 
-/**
- * Formats an ISO-8601 timestamp into a readable Bahasa Indonesia date/time label.
- */
-function formatIndonesianTimestamp(iso: string | null): string {
-  if (!iso) {
-    return 'Menunggu konfirmasi';
-  }
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return iso;
-  }
-  const wibDate = new Date(date.getTime() + 7 * 60 * 60 * 1000);
-  const yyyy = wibDate.getUTCFullYear();
-  const mm = String(wibDate.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(wibDate.getUTCDate()).padStart(2, '0');
-  const hh = String(wibDate.getUTCHours()).padStart(2, '0');
-  const min = String(wibDate.getUTCMinutes()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd} ${hh}:${min} WIB`;
-}
+const STATUS_TABS: readonly { readonly id: 'ALL' | PublicDeliveryStatus; readonly label: string }[] = [
+  { id: 'ALL', label: 'Semua Status' },
+  { id: 'VERIFIED', label: 'Terverifikasi PoD' },
+  { id: 'DISPATCHED', label: 'Dalam Pengiriman' },
+  { id: 'REJECTED', label: 'Ditolak' },
+];
 
 /**
- * Phase 5 Public Transparency Dashboard displaying real-time aggregated KPI cards,
+ * Public Transparency Dashboard displaying real-time aggregated KPI cards,
  * regional & entity filter controls, commodity absorption & fair-price compliance
  * breakdown, and a verified delivery timeline with immutable Proof-of-Delivery receipts.
  */
 export function PublicTransparencyDashboard({
-  initialSnapshot = DEFAULT_PUBLIC_TRANSPARENCY_SNAPSHOT,
+  initialSnapshot,
   onRefreshSnapshot,
 }: PublicTransparencyDashboardProps) {
   const [baseSnapshot, setBaseSnapshot] =
@@ -76,22 +67,25 @@ export function PublicTransparencyDashboard({
     null,
   );
   const [selectedKitchenId, setSelectedKitchenId] = useState<number | null>(null);
-  const [selectedStatus, setSelectedStatus] = useState<
-    'ALL' | 'VERIFIED' | 'DISPATCHED'
-  >('ALL');
+  const [selectedStatus, setSelectedStatus] = useState<'ALL' | PublicDeliveryStatus>('ALL');
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [inspectedDelivery, setInspectedDelivery] =
     useState<PublicDeliveryRecord | null>(null);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [refreshFailed, setRefreshFailed] = useState<boolean>(false);
 
   const activeFilter: PublicTransparencyFilter = useMemo(
     () => ({
       cooperativeId: selectedCooperativeId,
       kitchenId: selectedKitchenId,
       status: selectedStatus,
+      dateFrom,
+      dateTo,
       searchQuery,
     }),
-    [selectedCooperativeId, selectedKitchenId, selectedStatus, searchQuery],
+    [selectedCooperativeId, selectedKitchenId, selectedStatus, dateFrom, dateTo, searchQuery],
   );
 
   const filteredView = useMemo(
@@ -103,12 +97,16 @@ export function PublicTransparencyDashboard({
     selectedCooperativeId !== null ||
     selectedKitchenId !== null ||
     selectedStatus !== 'ALL' ||
+    dateFrom !== '' ||
+    dateTo !== '' ||
     searchQuery.trim().length > 0;
 
   const handleResetFilters = () => {
     setSelectedCooperativeId(null);
     setSelectedKitchenId(null);
     setSelectedStatus('ALL');
+    setDateFrom('');
+    setDateTo('');
     setSearchQuery('');
   };
 
@@ -120,6 +118,9 @@ export function PublicTransparencyDashboard({
     try {
       const fresh = await onRefreshSnapshot();
       setBaseSnapshot(fresh);
+      setRefreshFailed(false);
+    } catch {
+      setRefreshFailed(true);
     } finally {
       setIsRefreshing(false);
     }
@@ -161,7 +162,7 @@ export function PublicTransparencyDashboard({
             type="button"
             onClick={handleRefresh}
             disabled={isRefreshing}
-            className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-800 transition-colors hover:bg-stone-100 disabled:opacity-60 whitespace-nowrap"
+            className="inline-flex min-h-12 shrink-0 items-center justify-center gap-2 rounded-xl border border-stone-300 bg-white px-4 py-2 text-xs font-semibold text-stone-800 transition-colors hover:bg-stone-100 disabled:opacity-60 whitespace-nowrap"
           >
             <RefreshCw
               className={cn('h-4 w-4', isRefreshing && 'animate-spin')}
@@ -171,6 +172,12 @@ export function PublicTransparencyDashboard({
           </button>
         ) : null}
       </div>
+
+      {refreshFailed ? (
+        <p role="alert" className="text-sm font-semibold text-red-700">
+          Data terbaru belum bisa dimuat. Angka di bawah adalah data sebelumnya.
+        </p>
+      ) : null}
 
       {/* 1. Live KPI Summary Ribbon */}
       <div
@@ -279,6 +286,14 @@ export function PublicTransparencyDashboard({
               {kpis.verificationRatePercent}%)
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-1.5 text-xs text-stone-600 tabular-nums">
+              {kpis.rejectedDeliveriesCount > 0 ? (
+                <>
+                  <span className="font-semibold text-red-700">
+                    {kpis.rejectedDeliveriesCount} ditolak
+                  </span>
+                  <span aria-hidden="true">·</span>
+                </>
+              ) : null}
               <span>{kpis.supportedKitchensCount} Dapur SPPG</span>
               <span aria-hidden="true">·</span>
               <span>
@@ -295,8 +310,8 @@ export function PublicTransparencyDashboard({
         aria-label="Filter Wilayah dan Pengiriman Publik"
         className="rounded-2xl border border-stone-200 bg-white p-5"
       >
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
-          <div className="grid flex-1 grid-cols-1 gap-4 sm:grid-cols-3">
+        <div className="flex flex-col gap-4">
+          <div className="grid flex-1 grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
             {/* Cooperative Selector */}
             <div>
               <label
@@ -313,7 +328,7 @@ export function PublicTransparencyDashboard({
                     e.target.value ? Number(e.target.value) : null,
                   )
                 }
-                className="mt-1.5 block min-h-11 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                className="mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
               >
                 <option value="">Semua Koperasi Desa ({cooperatives.length})</option>
                 {cooperatives.map((coop) => (
@@ -340,7 +355,7 @@ export function PublicTransparencyDashboard({
                     e.target.value ? Number(e.target.value) : null,
                   )
                 }
-                className="mt-1.5 block min-h-11 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                className="mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
               >
                 <option value="">Semua Dapur SPPG ({kitchens.length})</option>
                 {kitchens.map((kitchen) => (
@@ -357,7 +372,7 @@ export function PublicTransparencyDashboard({
                 htmlFor="filter-public-search"
                 className="block text-xs font-semibold text-stone-700"
               >
-                Cari Komoditas, Desa, atau Token QR
+                Cari Komoditas atau Desa
               </label>
               <div className="relative mt-1.5">
                 <Search
@@ -370,26 +385,40 @@ export function PublicTransparencyDashboard({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Contoh: Beras, Cibogo, Banyumas..."
-                  className="block min-h-11 w-full rounded-xl border border-stone-300 bg-white pl-10 pr-3.5 py-2 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                  className="block min-h-12 w-full rounded-xl border border-stone-300 bg-white pl-10 pr-3.5 py-2 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                 />
               </div>
             </div>
+
+            {(
+              [
+                { id: 'filter-date-from', label: 'Dari Tanggal', value: dateFrom, set: setDateFrom },
+                { id: 'filter-date-to', label: 'Sampai Tanggal', value: dateTo, set: setDateTo },
+              ] as const
+            ).map((field) => (
+              <div key={field.id}>
+                <label htmlFor={field.id} className="block text-xs font-semibold text-stone-700">
+                  {field.label}
+                </label>
+                <input
+                  id={field.id}
+                  type="date"
+                  value={field.value}
+                  onChange={(e) => field.set(e.target.value)}
+                  className="mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
+                />
+              </div>
+            ))}
           </div>
 
           {/* Segmented Status Filter + Reset */}
-          <div className="flex flex-wrap items-center justify-between gap-3 lg:justify-end">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div
               role="group"
               aria-label="Filter Status Pengiriman"
-              className="inline-flex items-center gap-1 rounded-xl bg-stone-100 p-1"
+              className="flex flex-wrap items-center gap-1 rounded-xl bg-stone-100 p-1"
             >
-              {(
-                [
-                  { id: 'ALL', label: 'Semua Status' },
-                  { id: 'VERIFIED', label: 'Terverifikasi PoD' },
-                  { id: 'DISPATCHED', label: 'Dalam Pengiriman' },
-                ] as const
-              ).map((tab) => {
+              {STATUS_TABS.map((tab) => {
                 const isActive = selectedStatus === tab.id;
                 return (
                   <button
@@ -495,6 +524,15 @@ export function PublicTransparencyDashboard({
                           <span aria-hidden="true">·</span>
                           <span>{sharePercent}% porsi anggaran</span>
                         </div>
+                        <div
+                          className="mt-1.5 h-1.5 w-full max-w-40 rounded-full bg-stone-100"
+                          aria-hidden="true"
+                        >
+                          <div
+                            className="h-full rounded-full bg-emerald-600"
+                            style={{ width: `${sharePercent}%` }}
+                          />
+                        </div>
                       </td>
                       <td className="px-3 py-3.5 text-right font-mono text-sm font-semibold text-stone-900 tabular-nums">
                         {item.totalQuantity.toLocaleString('id-ID')} {item.unit}
@@ -522,7 +560,11 @@ export function PublicTransparencyDashboard({
                                 : 'text-emerald-800',
                           )}
                         >
-                          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                          {item.fairEvaluation.status === 'BELOW_BENCHMARK' ? (
+                            <TriangleAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
+                          ) : (
+                            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                          )}
                           <span>{item.fairEvaluation.label}</span>
                         </div>
                         <div className="text-[11px] text-stone-500 tabular-nums">
@@ -569,7 +611,7 @@ export function PublicTransparencyDashboard({
               <button
                 type="button"
                 onClick={handleResetFilters}
-                className="mt-4 inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-emerald-800"
+                className="mt-4 inline-flex min-h-12 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-emerald-800"
               >
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />
                 <span>Tampilkan Semua Pengiriman</span>
@@ -598,10 +640,6 @@ export function PublicTransparencyDashboard({
                         <span className="inline-flex items-center gap-1">
                           <Calendar className="h-3.5 w-3.5 text-stone-400" aria-hidden="true" />
                           Jadwal: {delivery.scheduledDate}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono text-[11px] text-stone-500">
-                          Token QR: {delivery.qrToken}
                         </span>
                       </div>
 
@@ -643,6 +681,11 @@ export function PublicTransparencyDashboard({
                             <CheckCircle2 className="h-4 w-4 text-emerald-700" aria-hidden="true" />
                             <span>TERVERIFIKASI SPPG (PoD)</span>
                           </span>
+                        ) : delivery.status === 'REJECTED' ? (
+                          <span className="inline-flex items-center gap-1.5 text-red-700">
+                            <XCircle className="h-4 w-4" aria-hidden="true" />
+                            <span>DITOLAK DAPUR SPPG</span>
+                          </span>
                         ) : (
                           <span className="inline-flex items-center gap-1.5 text-amber-800">
                             <Truck className="h-4 w-4 text-amber-600" aria-hidden="true" />
@@ -678,6 +721,12 @@ export function PublicTransparencyDashboard({
                             <td className="py-2 text-stone-600">{item.farmerLabel}</td>
                             <td className="py-2 text-right font-mono font-semibold text-stone-900 tabular-nums">
                               {item.quantity.toLocaleString('id-ID')} {item.unit}
+                              {item.receivedQuantity !== null &&
+                              item.receivedQuantity !== item.quantity ? (
+                                <span className="block text-[11px] font-semibold text-amber-800">
+                                  diterima {item.receivedQuantity.toLocaleString('id-ID')} {item.unit}
+                                </span>
+                              ) : null}
                             </td>
                             <td className="py-2 text-right font-mono text-stone-800 tabular-nums">
                               {formatRupiah(item.unitPrice)}/{item.unit}
@@ -715,11 +764,7 @@ export function PublicTransparencyDashboard({
                           <span className="inline-flex items-center gap-1">
                             <Clock className="h-3 w-3" aria-hidden="true" />
                             Waktu Verifikasi:{' '}
-                            {formatIndonesianTimestamp(delivery.proofOfDelivery.verifiedAtIso)}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono">
-                            Bukti Foto: {delivery.proofOfDelivery.photoPath}
+                            {formatWib(delivery.proofOfDelivery.verifiedAtIso, 'Menunggu konfirmasi')}
                           </span>
                         </div>
                       </div>
@@ -853,46 +898,25 @@ export function PublicTransparencyDashboard({
                 <div className="flex flex-wrap items-center gap-2 pt-1 text-xs text-stone-600 tabular-nums">
                   <span>
                     Waktu Pengesahan:{' '}
-                    {formatIndonesianTimestamp(
-                      inspectedDelivery.proofOfDelivery.verifiedAtIso,
-                    )}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono">
-                    Token QR: {inspectedDelivery.qrToken}
+                    {formatWib(inspectedDelivery.proofOfDelivery.verifiedAtIso, 'Menunggu konfirmasi')}
                   </span>
                 </div>
               </div>
 
               {/* Photo Evidence Preview Container */}
               <div className="rounded-xl border border-stone-200 bg-stone-50 p-4">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-stone-800">
-                    Arsip Foto Fisik Komoditas Terverifikasi
-                  </span>
-                  <span className="font-mono text-xs text-emerald-800">
-                    {inspectedDelivery.proofOfDelivery.photoPath}
-                  </span>
-                </div>
-                <div className="mt-3 flex flex-col items-center justify-center rounded-xl border border-dashed border-emerald-600/40 bg-gradient-to-br from-emerald-950 via-emerald-900 to-stone-900 p-6 text-center text-white">
-                  <ShieldCheck
-                    className="h-10 w-10 text-amber-400"
-                    aria-hidden="true"
-                  />
-                  <p className="mt-2 text-sm font-bold">
-                    Bukti Foto Komoditas Pangan Terverifikasi SPPG
-                  </p>
-                  <p className="mt-1 max-w-md text-xs text-emerald-200">
-                    Arsip gambar terkompresi ({inspectedDelivery.proofOfDelivery.photoPath})
-                    telah divalidasi bersama tanda tangan digital penerima dan tidak dapat diubah
-                    (immutable SQLite trigger).
-                  </p>
-                </div>
+                <p className="mb-3 text-xs font-bold text-stone-800">
+                  Foto Komoditas Saat Diterima
+                </p>
+                <EvidencePhoto
+                  src={inspectedDelivery.proofOfDelivery.photoPath}
+                  alt={`Foto bukti pengiriman #${inspectedDelivery.id}`}
+                />
               </div>
 
               <div className="flex items-center justify-between border-t border-stone-200 pt-4">
                 <div>
-                  <span className="text-xs text-stone-500">Total Nilai Pengiriman</span>
+                  <span className="text-xs text-stone-500">Total Nilai Diterima</span>
                   <p className="font-mono text-lg font-bold text-emerald-800 tabular-nums">
                     {formatRupiah(inspectedDelivery.totalValueIdr)}
                   </p>
@@ -900,7 +924,7 @@ export function PublicTransparencyDashboard({
                 <button
                   type="button"
                   onClick={() => setInspectedDelivery(null)}
-                  className="inline-flex min-h-11 items-center justify-center rounded-xl bg-stone-900 px-5 py-2.5 text-xs font-bold text-white transition-colors hover:bg-stone-800"
+                  className="inline-flex min-h-12 items-center justify-center rounded-xl bg-stone-900 px-5 py-2.5 text-xs font-bold text-white transition-colors hover:bg-stone-800"
                 >
                   Tutup Bukti Terima
                 </button>

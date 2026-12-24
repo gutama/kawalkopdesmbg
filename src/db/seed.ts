@@ -359,6 +359,10 @@ export function seedDatabase(db: AppDatabase): SeedSummary {
         rawItems.map((item) => ({
           ...item,
           totalValue: Math.round(item.quantity * item.unitPrice),
+          receivedQuantity:
+            item.deliveryId === subangVerified.id || item.deliveryId === banyumasVerified.id
+              ? item.quantity
+              : null,
         })),
       )
       .run();

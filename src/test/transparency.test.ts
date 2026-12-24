@@ -73,6 +73,8 @@ describe('Phase 5 Public Transparency Aggregations & Privacy Queries', () => {
     const serialized = JSON.stringify(snapshot);
 
     expect(serialized).not.toContain('DRAFT');
+    // Anyone holding a QR token could sign for the goods
+    expect(serialized).not.toContain('mbg_');
     // Verify none of the seeded cooperative or farmer phone numbers leak into public view
     expect(serialized).not.toContain('0812-2345-6781');
     expect(serialized).not.toContain('0813-2890-4412');
@@ -112,6 +114,14 @@ describe('Phase 5 Public Transparency Aggregations & Privacy Queries', () => {
     expect(verifiedOnly.deliveries).toHaveLength(2);
     expect(verifiedOnly.kpis.inTransitFundsIdr).toBe(0);
     expect(verifiedOnly.kpis.verificationRatePercent).toBe(100);
+
+    // Filter by date range
+    expect(
+      filterPublicTransparencySnapshot(fullSnapshot, {
+        dateFrom: '2026-10-15',
+        dateTo: '2026-10-16',
+      }).deliveries.map((d) => d.scheduledDate).sort(),
+    ).toEqual(['2026-10-15', '2026-10-16']);
 
     // Filter by search query matching commodity "Susu Sapi"
     const milkSearch = filterPublicTransparencySnapshot(fullSnapshot, {

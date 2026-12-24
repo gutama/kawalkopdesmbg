@@ -3,6 +3,8 @@ import { Plus_Jakarta_Sans, JetBrains_Mono } from 'next/font/google';
 import './globals.css';
 import { SessionProvider } from '@/components/session-provider';
 import { AppHeader } from '@/components/app-header';
+import { getServerPersona } from '@/lib/server-session';
+import { switchRoleAction } from './actions';
 
 const jakartaSans = Plus_Jakarta_Sans({
   variable: '--font-geist-sans',
@@ -35,11 +37,13 @@ export const metadata: Metadata = {
 };
 
 /** Root application layout wrapping all pages in the demo role session and responsive header. */
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  const { role } = await getServerPersona();
+
   return (
     <html
       lang="id"
@@ -49,7 +53,7 @@ export default function RootLayout({
         suppressHydrationWarning
         className="min-h-full flex flex-col bg-stone-50 text-stone-900 font-sans"
       >
-        <SessionProvider>
+        <SessionProvider initialRole={role} onRoleChange={switchRoleAction}>
           <AppHeader />
           <div className="flex-1 flex flex-col">{children}</div>
         </SessionProvider>

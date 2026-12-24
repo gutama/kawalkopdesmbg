@@ -9,7 +9,6 @@ import {
   PackagePlus,
   Scale,
   Sprout,
-  UserCheck,
   Users,
 } from 'lucide-react';
 import { useSession } from '@/components/session-provider';
@@ -21,16 +20,18 @@ import {
 } from '@/lib/procurement';
 import type {
   CooperativeProcurementWorkspace,
+  OpenSupplyOffer,
   ProcurementLedgerItem,
   RecordFarmerProcurementRequest,
   RecordFarmerProcurementResult,
 } from '@/lib/procurement-service';
+import { CONNECTION_LOST_MESSAGE, useDraft } from '@/lib/use-draft';
 import { cn } from '@/lib/utils';
 
 /** Props for the ProcurementWorkspace component. */
 export interface ProcurementWorkspaceProps {
   readonly initialWorkspace: CooperativeProcurementWorkspace;
-  readonly onSubmitProcurement?: (
+  readonly onSubmitProcurement: (
     request: RecordFarmerProcurementRequest,
   ) => Promise<RecordFarmerProcurementResult>;
 }
@@ -50,20 +51,26 @@ export function ProcurementWorkspace({
   initialWorkspace,
   onSubmitProcurement,
 }: ProcurementWorkspaceProps) {
-  const { role, setRole, canPerform } = useSession();
+  const { role } = useSession();
 
   const [items, setItems] = useState<readonly ProcurementLedgerItem[]>(
     initialWorkspace.items,
   );
-  const [selectedFarmerId, setSelectedFarmerId] = useState<number>(
-    initialWorkspace.farmers[0]?.id ?? 1,
+  const [initialForm] = useState(() => ({
+    farmerId: initialWorkspace.farmers[0]?.id ?? 0,
+    commodityId: initialWorkspace.commodities[0]?.id ?? 0,
+    quantity: '',
+    unitPrice: String(initialWorkspace.commodities[0]?.benchmarkPrice ?? ''),
+  }));
+  const [form, updateForm, clearForm] = useDraft(
+    `procurement:${initialWorkspace.cooperative.id}`,
+    initialForm,
   );
-  const [selectedCommodityId, setSelectedCommodityId] = useState<number>(
-    initialWorkspace.commodities[0]?.id ?? 1,
-  );
-  const [quantity, setQuantity] = useState<string>('100');
-  const [unitPrice, setUnitPrice] = useState<string>(
-    String(initialWorkspace.commodities[0]?.benchmarkPrice ?? 13500),
+  const { farmerId: selectedFarmerId, commodityId: selectedCommodityId, quantity, unitPrice } = form;
+  const [selectedOffer, setSelectedOffer] = useState<OpenSupplyOffer | null>(null);
+  const [boughtOfferIds, setBoughtOfferIds] = useState<readonly number[]>([]);
+  const openOffers = initialWorkspace.openOffers.filter(
+    (offer) => !boughtOfferIds.includes(offer.id),
   );
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{
@@ -91,20 +98,30 @@ export function ProcurementWorkspace({
   );
 
   const handleCommodityChange = (newCommodityId: number) => {
-    setSelectedCommodityId(newCommodityId);
     const found = initialWorkspace.commodities.find((c) => c.id === newCommodityId);
-    if (found) {
-      setUnitPrice(String(found.benchmarkPrice));
-    }
+    updateForm({
+      commodityId: newCommodityId,
+      unitPrice: found ? String(found.benchmarkPrice) : unitPrice,
+    });
+  };
+
+  const handleUseOffer = (offer: OpenSupplyOffer) => {
+    setSelectedOffer(offer);
+    handleCommodityChange(offer.commodityId);
+    updateForm({ farmerId: offer.farmerId, quantity: String(offer.quantity) });
+    document.getElementById('procurement-quantity')?.focus();
   };
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setFeedback(null);
 
-    if (!onSubmitProcurement) {
-      return;
-    }
+    // The offer only counts as fulfilled if the form still matches it.
+    const offerId =
+      selectedOffer?.farmerId === selectedFarmerId &&
+      selectedOffer.commodityId === selectedCommodityId
+        ? selectedOffer.id
+        : null;
 
     setIsSubmitting(true);
     try {
@@ -115,6 +132,7 @@ export function ProcurementWorkspace({
         commodityId: selectedCommodityId,
         quantity: Number(quantity),
         unitPrice: Number(unitPrice),
+        offerId,
       });
 
       if (!response.success) {
@@ -123,16 +141,21 @@ export function ProcurementWorkspace({
       }
 
       setItems((prev) => [response.item, ...prev]);
+      clearForm();
+      if (offerId !== null) {
+        setBoughtOfferIds((prev) => [...prev, offerId]);
+        setSelectedOffer(null);
+      }
       setFeedback({
         type: 'success',
         message: `Pengadaan hasil tani berhasil dicatat: ${response.item.quantity} ${response.item.unit} ${response.item.commodityName} dari ${response.item.farmerName}.`,
       });
+    } catch {
+      setFeedback({ type: 'error', message: CONNECTION_LOST_MESSAGE });
     } finally {
       setIsSubmitting(false);
     }
   };
-
-  const canRecordProcurement = canPerform('RECORD_PROCUREMENT');
 
   return (
     <div className="space-y-8">
@@ -199,34 +222,33 @@ export function ProcurementWorkspace({
         </div>
       </section>
 
-      {/* Role Guard or Procurement Form */}
-      {!canRecordProcurement ? (
-        <section className="rounded-2xl border border-amber-300 bg-amber-50 p-6 text-stone-900 shadow-xs">
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-amber-900">
-                <UserCheck className="h-5 w-5 shrink-0" aria-hidden="true" />
-                <h2 className="text-base font-bold">
-                  Aktifkan Peran Pengurus Koperasi untuk Mencatat Pengadaan
-                </h2>
-              </div>
-              <p className="text-sm text-stone-700">
-                Anda sedang mengakses halaman ini dalam mode{' '}
-                <span className="font-semibold">{role}</span>. Beralihlah ke peran Pengurus
-                Koperasi untuk mencatat pembelian hasil panen petani lokal.
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setRole('KOPERASI_ADMIN')}
-              className="inline-flex min-h-12 shrink-0 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-5 py-3 text-sm font-bold text-white shadow-xs transition-colors hover:bg-emerald-800"
-            >
-              Beralih ke Peran Pengurus Koperasi
-            </button>
-          </div>
+      {openOffers.length > 0 ? (
+        <section className="rounded-2xl border border-amber-300 bg-amber-50 p-6">
+          <h2 className="text-lg font-bold text-stone-900">Tawaran Panen dari Petani</h2>
+          <ul className="mt-2 divide-y divide-amber-200">
+            {openOffers.map((offer) => (
+              <li key={offer.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                <div className="text-sm">
+                  <p className="font-semibold text-stone-900">
+                    {offer.commodityName}, {offer.quantity.toLocaleString('id-ID')} {offer.unit}
+                  </p>
+                  <p className="text-stone-700">
+                    {offer.farmerName}, siap {offer.availableDate}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleUseOffer(offer)}
+                  className="min-h-12 rounded-xl border border-emerald-700 bg-white px-5 text-sm font-bold text-emerald-800 hover:bg-emerald-50"
+                >
+                  Isi ke Formulir
+                </button>
+              </li>
+            ))}
+          </ul>
         </section>
-      ) : (
+      ) : null}
+
         <section className="grid grid-cols-1 gap-6 lg:grid-cols-3">
           {/* Procurement Recording Form */}
           <div className="rounded-2xl border border-stone-200 bg-white p-6 shadow-xs lg:col-span-2">
@@ -256,7 +278,7 @@ export function ProcurementWorkspace({
                   <select
                     id="procurement-farmer"
                     value={selectedFarmerId}
-                    onChange={(e) => setSelectedFarmerId(Number(e.target.value))}
+                    onChange={(e) => updateForm({ farmerId: Number(e.target.value) })}
                     className="mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                   >
                     {initialWorkspace.farmers.map((farmer) => (
@@ -299,11 +321,11 @@ export function ProcurementWorkspace({
                   <input
                     id="procurement-quantity"
                     type="number"
-                    min="1"
+                    min="0.01"
                     step="any"
                     required
                     value={quantity}
-                    onChange={(e) => setQuantity(e.target.value)}
+                    onChange={(e) => updateForm({ quantity: e.target.value })}
                     className="mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                   />
                 </div>
@@ -318,11 +340,11 @@ export function ProcurementWorkspace({
                   <input
                     id="procurement-unit-price"
                     type="number"
-                    min="100"
-                    step="100"
+                    min="1"
+                    step="1"
                     required
                     value={unitPrice}
-                    onChange={(e) => setUnitPrice(e.target.value)}
+                    onChange={(e) => updateForm({ unitPrice: e.target.value })}
                     className="mt-1.5 block min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3.5 py-2.5 text-sm text-stone-900 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
                   />
                 </div>
@@ -403,7 +425,6 @@ export function ProcurementWorkspace({
             </ul>
           </div>
         </section>
-      )}
 
       {/* Recorded Farmer Produce Ledger */}
       <section className="rounded-2xl border border-stone-200 bg-white p-6 shadow-xs">

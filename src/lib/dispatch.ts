@@ -17,6 +17,8 @@ import {
   evaluateFairPrice,
   type FairPriceEvaluation,
 } from '@/lib/procurement';
+import { appendAuditEvent } from '@/lib/audit';
+import { isCalendarDate } from '@/lib/dates';
 import { canPerformAction, type UserRole } from '@/lib/session';
 
 /** Line item input for creating a new delivery dispatch order. */
@@ -50,6 +52,8 @@ export interface DeliveryPassLineItem {
   readonly farmerId: number | null;
   readonly farmerName: string;
   readonly quantity: number;
+  /** Quantity accepted by the kitchen, or null before inspection. */
+  readonly receivedQuantity: number | null;
   readonly unitPrice: number;
   readonly totalValue: number;
   readonly evaluation: FairPriceEvaluation;
@@ -72,6 +76,8 @@ export interface DeliveryPassView {
   readonly kitchenAddress: string;
   readonly items: readonly DeliveryPassLineItem[];
   readonly totalValue: number;
+  /** Value of the goods the kitchen accepted, or null before inspection. */
+  readonly receivedValue: number | null;
   readonly receiverName: string | null;
   readonly verifiedAtIso: string | null;
   readonly signOffNote: string | null;
@@ -88,7 +94,8 @@ export type CreateDeliveryDispatchResult =
   | { readonly success: true; readonly dispatch: DeliveryPassView }
   | { readonly success: false; readonly error: string };
 
-const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+/** Most recent passes loaded for a cooperative's dispatch screen. */
+const COOPERATIVE_PASS_LIMIT = 50;
 
 /**
  * Generates a unique, cryptographically random QR security token for a
@@ -161,7 +168,7 @@ export function validateDispatchInput(
   if (!Number.isInteger(kitchenId) || kitchenId <= 0) {
     return { success: false, error: 'Pilih Dapur SPPG tujuan pengiriman.' };
   }
-  if (!ISO_DATE_PATTERN.test(scheduledDate)) {
+  if (!isCalendarDate(scheduledDate)) {
     return {
       success: false,
       error: 'Tanggal pengiriman harus berformat YYYY-MM-DD.',
@@ -262,6 +269,7 @@ export async function getDeliveryPassById(
       farmerId: deliveryItems.farmerId,
       farmerName: farmers.name,
       quantity: deliveryItems.quantity,
+      receivedQuantity: deliveryItems.receivedQuantity,
       unitPrice: deliveryItems.unitPrice,
       totalValue: deliveryItems.totalValue,
     })
@@ -280,12 +288,21 @@ export async function getDeliveryPassById(
     farmerId: item.farmerId,
     farmerName: item.farmerName ?? 'Gabungan Petani Desa',
     quantity: item.quantity,
+    receivedQuantity: item.receivedQuantity,
     unitPrice: item.unitPrice,
     totalValue: item.totalValue,
     evaluation: evaluateFairPrice(item.unitPrice, item.benchmarkPrice),
   }));
 
   const totalValue = items.reduce((sum, item) => sum + item.totalValue, 0);
+  const isInspected = deliveryRow.status === 'VERIFIED' || deliveryRow.status === 'REJECTED';
+  const receivedValue = isInspected
+    ? items.reduce(
+        (sum, item) =>
+          sum + calculateLineTotal(item.receivedQuantity ?? item.quantity, item.unitPrice),
+        0,
+      )
+    : null;
   const qrCodeDataUrl = await generateQrCodeDataUrl(deliveryRow.qrToken);
 
   return {
@@ -308,6 +325,7 @@ export async function getDeliveryPassById(
     kitchenAddress: deliveryRow.kitchenAddress,
     items,
     totalValue,
+    receivedValue,
     receiverName: deliveryRow.receiverName ?? null,
     verifiedAtIso: deliveryRow.verifiedAt ? deliveryRow.verifiedAt.toISOString() : null,
     signOffNote: deliveryRow.signOffNote ?? null,
@@ -318,13 +336,14 @@ export async function getDeliveryPassById(
 /** Lists all delivery dispatches (with QR code passes) for a cooperative, newest first. */
 export async function getCooperativeDispatches(
   db: AppDatabase,
-  cooperativeId: number = 1,
+  cooperativeId: number,
 ): Promise<DeliveryPassView[]> {
   const rows = db
     .select({ id: deliveries.id })
     .from(deliveries)
     .where(eq(deliveries.cooperativeId, cooperativeId))
     .orderBy(desc(deliveries.id))
+    .limit(COOPERATIVE_PASS_LIMIT)
     .all();
 
   const passes: DeliveryPassView[] = [];
@@ -335,6 +354,99 @@ export async function getCooperativeDispatches(
     }
   }
   return passes;
+}
+
+/** Appends the dispatch to the audit log, summarising what left the cooperative. */
+function recordDispatch(db: AppDatabase, deliveryId: number, role: UserRole): void {
+  const delivery = db.select().from(deliveries).where(eq(deliveries.id, deliveryId)).get();
+  const items = db
+    .select()
+    .from(deliveryItems)
+    .where(eq(deliveryItems.deliveryId, deliveryId))
+    .all();
+  appendAuditEvent(db, {
+    action: 'DISPATCH_CREATED',
+    entityType: 'delivery',
+    entityId: deliveryId,
+    actorRole: role,
+    payload: {
+      cooperativeId: delivery?.cooperativeId ?? null,
+      kitchenId: delivery?.kitchenId ?? null,
+      itemCount: items.length,
+      totalValue: items.reduce((sum, item) => sum + item.totalValue, 0),
+    },
+  });
+}
+
+/** Request payload for sending the cooperative's recorded procurement pool. */
+export interface DispatchProcurementPoolRequest {
+  readonly role: UserRole;
+  readonly cooperativeId: number;
+  readonly deliveryId: number;
+  readonly kitchenId: number;
+  readonly scheduledDate: string;
+}
+
+/**
+ * Sends the cooperative's `DRAFT` procurement pool as it is, so purchases that
+ * were already recorded do not have to be typed again.
+ */
+export async function dispatchProcurementPool(
+  db: AppDatabase,
+  request: DispatchProcurementPoolRequest,
+): Promise<CreateDeliveryDispatchResult> {
+  if (!canPerformAction(request.role, 'CREATE_DISPATCH')) {
+    return {
+      success: false,
+      error:
+        'Hanya Pengurus Koperasi (KOPERASI_ADMIN) yang dapat menerbitkan Surat Jalan pengiriman.',
+    };
+  }
+  const scheduledDate = String(request.scheduledDate ?? '').trim();
+  if (!isCalendarDate(scheduledDate)) {
+    return { success: false, error: 'Tanggal pengiriman harus berformat YYYY-MM-DD.' };
+  }
+  const kitchen = db.select().from(kitchens).where(eq(kitchens.id, request.kitchenId)).get();
+  if (!kitchen) {
+    return { success: false, error: 'Dapur SPPG tujuan tidak ditemukan.' };
+  }
+
+  const error = db.$client
+    .transaction((): string | null => {
+      const pool = db.select().from(deliveries).where(eq(deliveries.id, request.deliveryId)).get();
+      if (!pool || pool.cooperativeId !== request.cooperativeId || pool.status !== 'DRAFT') {
+        return 'Stok pengadaan tidak ditemukan atau sudah dikirim.';
+      }
+      const hasItems = db
+        .select({ id: deliveryItems.id })
+        .from(deliveryItems)
+        .where(eq(deliveryItems.deliveryId, pool.id))
+        .get();
+      if (!hasItems) {
+        return 'Belum ada pengadaan yang dapat dikirim.';
+      }
+      db.update(deliveries)
+        .set({
+          status: 'DISPATCHED',
+          kitchenId: kitchen.id,
+          scheduledDate,
+          qrToken: generateDispatchQrToken(pool.cooperativeId, scheduledDate),
+          dispatchedAt: new Date(),
+        })
+        .where(eq(deliveries.id, pool.id))
+        .run();
+      recordDispatch(db, pool.id, request.role);
+      return null;
+    })
+    .immediate();
+  if (error) {
+    return { success: false, error };
+  }
+
+  const pass = await getDeliveryPassById(db, request.deliveryId);
+  return pass
+    ? { success: true, dispatch: pass }
+    : { success: false, error: 'Gagal memuat Surat Jalan Digital.' };
 }
 
 /**
@@ -374,6 +486,25 @@ export async function createDeliveryDispatch(
     return { success: false, error: 'Dapur SPPG tujuan tidak ditemukan.' };
   }
 
+  const knownCommodityIds = new Set(
+    db.select({ id: commodities.id }).from(commodities).all().map((row) => row.id),
+  );
+  if (items.some((item) => !knownCommodityIds.has(item.commodityId))) {
+    return { success: false, error: 'Komoditas pangan tidak ditemukan.' };
+  }
+
+  const memberFarmerIds = new Set(
+    db
+      .select({ id: farmers.id })
+      .from(farmers)
+      .where(eq(farmers.cooperativeId, cooperative.id))
+      .all()
+      .map((row) => row.id),
+  );
+  if (items.some((item) => item.farmerId != null && !memberFarmerIds.has(item.farmerId))) {
+    return { success: false, error: 'Petani yang dipilih tidak terdaftar pada koperasi ini.' };
+  }
+
   const qrToken = generateDispatchQrToken(cooperative.id, scheduledDate);
 
   let createdDeliveryId = 0;
@@ -405,9 +536,11 @@ export async function createDeliveryDispatch(
         })),
       )
       .run();
+
+    recordDispatch(db, insertedDelivery.id, request.role);
   });
 
-  runTx();
+  runTx.immediate();
 
   const pass = await getDeliveryPassById(db, createdDeliveryId);
   if (!pass) {

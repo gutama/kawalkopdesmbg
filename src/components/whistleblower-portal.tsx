@@ -8,7 +8,6 @@ import {
   CheckCircle2,
   ChefHat,
   Clock,
-  FileCheck2,
   Filter,
   Lock,
   MessageSquarePlus,
@@ -32,57 +31,46 @@ import {
   type ReportStatus,
 } from '@/db/schema';
 import { useSession } from '@/components/session-provider';
+import { EvidencePhoto } from '@/components/evidence-photo';
+import { formatWib } from '@/lib/dates';
+import { compressPhoto, dataUrlSizeKb } from '@/lib/photo-compress';
+import { CONNECTION_LOST_MESSAGE, useDraft } from '@/lib/use-draft';
 import { cn } from '@/lib/utils';
 import {
-  DEFAULT_PUBLIC_WHISTLEBLOWER_SNAPSHOT,
   REPORT_CATEGORY_LABELS,
   REPORT_SEVERITY_LABELS,
   REPORT_STATUS_LABELS,
   REPORTER_ROLE_OPTIONS,
   buildWhistleblowerKpis,
-  compressAndStoreReportPhoto,
   filterWhistleblowerSnapshot,
-  maskReporterIdentity,
   type PublicCommunityReport,
   type PublicWhistleblowerSnapshot,
   type SubmitCommunityReportInput,
   type TriageCommunityReportInput,
   type WhistleblowerFilter,
   type WhistleblowerMutationResult,
-} from '@/lib/whistleblower';
+} from '@/lib/report-view';
 
 /** Props for the Community Whistleblower Portal component. */
 export interface WhistleblowerPortalProps {
-  readonly initialSnapshot?: PublicWhistleblowerSnapshot;
+  readonly initialSnapshot: PublicWhistleblowerSnapshot;
   readonly initialDeliveryId?: number | null;
-  readonly onSubmitReport?: (
+  readonly onSubmitReport: (
     input: SubmitCommunityReportInput,
   ) => Promise<WhistleblowerMutationResult>;
-  readonly onTriageReport?: (
+  readonly onTriageReport: (
     input: TriageCommunityReportInput,
   ) => Promise<WhistleblowerMutationResult>;
-  readonly onRefreshSnapshot?: (
-    filter?: WhistleblowerFilter,
-  ) => Promise<PublicWhistleblowerSnapshot>;
+  readonly onRefreshSnapshot?: () => Promise<PublicWhistleblowerSnapshot>;
 }
 
-/** Formats an ISO-8601 timestamp into a readable Bahasa Indonesia WIB label. */
-function formatWibTimestamp(iso: string | null): string {
-  if (!iso) {
-    return 'Baru saja';
-  }
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return iso;
-  }
-  const wibDate = new Date(date.getTime() + 7 * 60 * 60 * 1000);
-  const yyyy = wibDate.getUTCFullYear();
-  const mm = String(wibDate.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(wibDate.getUTCDate()).padStart(2, '0');
-  const hh = String(wibDate.getUTCHours()).padStart(2, '0');
-  const min = String(wibDate.getUTCMinutes()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd} ${hh}:${min} WIB`;
+/** Report text kept while the tab is open. Name, contact and photo are never saved. */
+interface ReportDraft {
+  readonly title: string;
+  readonly description: string;
 }
+
+const EMPTY_REPORT: ReportDraft = { title: '', description: '' };
 
 const STATUS_BADGE_CLASSES: Record<ReportStatus, string> = {
   BARU: 'border-amber-300 bg-amber-100 text-amber-950',
@@ -120,14 +108,18 @@ function upsertReportInSnapshot(
  * by Koperasi Desa admins and SPPG kitchen staff.
  */
 export function WhistleblowerPortal({
-  initialSnapshot = DEFAULT_PUBLIC_WHISTLEBLOWER_SNAPSHOT,
+  initialSnapshot,
   initialDeliveryId = null,
   onSubmitReport,
   onTriageReport,
   onRefreshSnapshot,
 }: WhistleblowerPortalProps) {
   const { role, persona, canPerform } = useSession();
-  const canTriage = canPerform('TRIAGE_REPORT');
+  const canTriage = (report: PublicCommunityReport) =>
+    canPerform('TRIAGE_REPORT') &&
+    ((report.cooperativeId === null && report.kitchenId === null) ||
+      (report.cooperativeId !== null && report.cooperativeId === persona.cooperativeId) ||
+      (report.kitchenId !== null && report.kitchenId === persona.kitchenId));
 
   const initialLinkedDelivery = useMemo(
     () =>
@@ -157,10 +149,13 @@ export function WhistleblowerPortal({
   const [linkedCooperativeId, setLinkedCooperativeId] = useState<number | null>(
     initialLinkedDelivery?.cooperativeId ?? null,
   );
-  const [title, setTitle] = useState<string>('');
-  const [description, setDescription] = useState<string>('');
+  const [{ title, description }, updateReport, clearReport] = useDraft<ReportDraft>(
+    'report',
+    EMPTY_REPORT,
+    'tab',
+  );
   const [photoData, setPhotoData] = useState<string | null>(null);
-  const [photoFileName, setPhotoFileName] = useState<string | null>(null);
+  const [photoError, setPhotoError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [formFeedback, setFormFeedback] = useState<{
     readonly type: 'success' | 'error';
@@ -223,27 +218,18 @@ export function WhistleblowerPortal({
     }
   }
 
-  function handlePhotoFileChange(event: React.ChangeEvent<HTMLInputElement>) {
+  async function handlePhotoFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
+    setPhotoData(null);
+    setPhotoError(null);
     if (!file) {
-      setPhotoData(null);
-      setPhotoFileName(null);
       return;
     }
-
-    setPhotoFileName(file.name);
-    if (typeof FileReader === 'undefined') {
-      setPhotoData(`data:image/jpeg;base64,${file.name}`);
-      return;
+    try {
+      setPhotoData(await compressPhoto(file));
+    } catch {
+      setPhotoError('Foto tidak terbaca. Yuk pilih atau ambil ulang fotonya.');
     }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setPhotoData(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
   }
 
   async function handleRefresh() {
@@ -302,69 +288,17 @@ export function WhistleblowerPortal({
 
     setIsSubmitting(true);
     try {
-      if (onSubmitReport) {
-        const result = await onSubmitReport(payload);
-        if (!result.success) {
-          setFormFeedback({ type: 'error', message: result.error });
-          return;
-        }
-        if (onRefreshSnapshot) {
-          const latest = await onRefreshSnapshot();
-          setBaseSnapshot(latest);
-        } else {
-          setBaseSnapshot((prev) => upsertReportInSnapshot(prev, result.report));
-        }
-      } else {
-        const selectedCoop = payload.cooperativeId
-          ? baseSnapshot.cooperatives.find((c) => c.id === payload.cooperativeId) ?? null
-          : null;
-        const selectedKitchen = payload.kitchenId
-          ? baseSnapshot.kitchens.find((k) => k.id === payload.kitchenId) ?? null
-          : null;
-        const nextId =
-          baseSnapshot.reports.reduce((max, item) => Math.max(max, item.id), 0) + 1;
-        const localReport: PublicCommunityReport = {
-          id: nextId,
-          category: payload.category,
-          categoryLabel: REPORT_CATEGORY_LABELS[payload.category],
-          severity: payload.severity,
-          severityLabel: REPORT_SEVERITY_LABELS[payload.severity],
-          status: 'BARU',
-          statusLabel: REPORT_STATUS_LABELS.BARU,
-          reporterRoleLabel: payload.reporterRoleLabel,
-          reporterDisplayName: maskReporterIdentity(
-            payload.reporterName,
-            payload.isAnonymous,
-          ),
-          isAnonymous: payload.isAnonymous,
-          deliveryId: selectedDelivery?.id ?? null,
-          deliveryQrToken: selectedDelivery?.qrToken ?? null,
-          cooperativeId: selectedCoop?.id ?? null,
-          cooperativeName: selectedCoop?.name ?? null,
-          cooperativeRegency: selectedCoop?.regency ?? null,
-          kitchenId: selectedKitchen?.id ?? null,
-          kitchenName: selectedKitchen?.name ?? null,
-          kitchenRegency: selectedKitchen?.regency ?? null,
-          title: trimmedTitle,
-          description: trimmedDescription,
-          photoPath: compressAndStoreReportPhoto(
-            payload.category.toLowerCase(),
-            payload.photoData,
-          ),
-          responseNote: null,
-          respondedBy: null,
-          resolvedAtIso: null,
-          createdAtIso: new Date().toISOString(),
-        };
-        setBaseSnapshot((prev) => upsertReportInSnapshot(prev, localReport));
+      const result = await onSubmitReport(payload);
+      if (!result.success) {
+        setFormFeedback({ type: 'error', message: result.error });
+        return;
       }
+      setBaseSnapshot((prev) => upsertReportInSnapshot(prev, result.report));
 
-      setTitle('');
-      setDescription('');
+      clearReport();
       setReporterName('');
       setReporterContact('');
       setPhotoData(null);
-      setPhotoFileName(null);
       setFormFeedback({
         type: 'success',
         message:
@@ -373,7 +307,7 @@ export function WhistleblowerPortal({
     } catch {
       setFormFeedback({
         type: 'error',
-        message: 'Terjadi kesalahan saat mengirim laporan. Silakan coba kembali.',
+        message: CONNECTION_LOST_MESSAGE,
       });
     } finally {
       setIsSubmitting(false);
@@ -413,35 +347,17 @@ export function WhistleblowerPortal({
     setIsTriaging(true);
     setTriageError(null);
     try {
-      if (onTriageReport) {
-        const result = await onTriageReport(input);
-        if (!result.success) {
-          setTriageError(result.error);
-          return;
-        }
-        if (onRefreshSnapshot) {
-          const latest = await onRefreshSnapshot();
-          setBaseSnapshot(latest);
-        } else {
-          setBaseSnapshot((prev) => upsertReportInSnapshot(prev, result.report));
-        }
-      } else {
-        const updatedReport: PublicCommunityReport = {
-          ...triagingReport,
-          status: triageStatus,
-          statusLabel: REPORT_STATUS_LABELS[triageStatus],
-          responseNote: trimmedNote,
-          respondedBy: actorLabel,
-          resolvedAtIso:
-            triageStatus === 'SELESAI' ? new Date().toISOString() : null,
-        };
-        setBaseSnapshot((prev) => upsertReportInSnapshot(prev, updatedReport));
+      const result = await onTriageReport(input);
+      if (!result.success) {
+        setTriageError(result.error);
+        return;
       }
+      setBaseSnapshot((prev) => upsertReportInSnapshot(prev, result.report));
 
       setTriagingReport(null);
       setTriageNote('');
     } catch {
-      setTriageError('Gagal menyimpan tindak lanjut laporan.');
+      setTriageError(CONNECTION_LOST_MESSAGE);
     } finally {
       setIsTriaging(false);
     }
@@ -756,7 +672,7 @@ export function WhistleblowerPortal({
                 required
                 minLength={5}
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e) => updateReport({ title: e.target.value })}
                 placeholder="Contoh: Kualitas sayur layu di pengiriman pagi atau selisih harga gabah"
                 className="min-h-12 w-full rounded-xl border border-stone-300 px-3.5 text-sm text-stone-900 placeholder:text-stone-400"
               />
@@ -775,7 +691,7 @@ export function WhistleblowerPortal({
                 minLength={10}
                 rows={4}
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                onChange={(e) => updateReport({ description: e.target.value })}
                 placeholder="Jelaskan lokasi dapur/koperasi, waktu kejadian, komoditas terdampak, dan saran perbaikan..."
                 className="w-full rounded-xl border border-stone-300 p-3.5 text-sm text-stone-900 placeholder:text-stone-400"
               />
@@ -857,10 +773,18 @@ export function WhistleblowerPortal({
                   onChange={handlePhotoFileChange}
                   className="block w-full text-xs text-stone-600 file:mr-3 file:rounded-lg file:border-0 file:bg-emerald-100 file:px-3 file:py-2 file:text-xs file:font-semibold file:text-emerald-900 hover:file:bg-emerald-200"
                 />
-                {photoFileName ? (
-                  <p className="mt-1 text-xs font-medium text-emerald-700">
-                    Foto siap dilampirkan: {photoFileName}
+                {photoError ? (
+                  <p role="alert" className="mt-1 text-xs font-semibold text-red-700">
+                    {photoError}
                   </p>
+                ) : null}
+                {photoData ? (
+                  <div className="mt-2 max-w-xs space-y-1">
+                    <EvidencePhoto src={photoData} alt="Pratinjau foto laporan" />
+                    <p className="text-xs font-medium text-emerald-700">
+                      Foto siap dilampirkan ({dataUrlSizeKb(photoData)} KB, info lokasi dihapus)
+                    </p>
+                  </div>
                 ) : null}
               </div>
             </div>
@@ -955,7 +879,7 @@ export function WhistleblowerPortal({
               onChange={(e) =>
                 setCategoryFilter(e.target.value as ReportCategory | 'ALL')
               }
-              className="min-h-11 w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900"
+              className="min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900"
             >
               <option value="ALL">Semua Kategori</option>
               {REPORT_CATEGORIES.map((item) => (
@@ -980,7 +904,7 @@ export function WhistleblowerPortal({
               onChange={(e) =>
                 setCooperativeFilter(e.target.value ? Number(e.target.value) : null)
               }
-              className="min-h-11 w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900"
+              className="min-h-12 w-full rounded-xl border border-stone-300 bg-white px-3 text-sm text-stone-900"
             >
               <option value="">Semua Koperasi</option>
               {baseSnapshot.cooperatives.map((coop) => (
@@ -1010,7 +934,7 @@ export function WhistleblowerPortal({
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Cari komoditas, koperasi, atau isi laporan..."
-                className="min-h-11 w-full rounded-xl border border-stone-300 bg-white pl-9 pr-3 text-sm text-stone-900 placeholder:text-stone-400"
+                className="min-h-12 w-full rounded-xl border border-stone-300 bg-white pl-9 pr-3 text-sm text-stone-900 placeholder:text-stone-400"
               />
             </div>
           </div>
@@ -1067,12 +991,12 @@ export function WhistleblowerPortal({
                   </p>
                 </div>
 
-                {canTriage && report.status !== 'SELESAI' ? (
+                {canTriage(report) && report.status !== 'SELESAI' ? (
                   <button
                     type="button"
                     data-testid={`triage-btn-${report.id}`}
                     onClick={() => openTriageModal(report)}
-                    className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-emerald-800 whitespace-nowrap"
+                    className="inline-flex min-h-12 shrink-0 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-2 text-xs font-bold text-white transition-colors hover:bg-emerald-800 whitespace-nowrap"
                   >
                     <UserCheck className="h-4 w-4" aria-hidden="true" />
                     <span>Tindak Lanjuti Laporan</span>
@@ -1111,18 +1035,17 @@ export function WhistleblowerPortal({
                   </span>
                 ) : null}
 
-                {report.photoPath ? (
-                  <span className="inline-flex items-center gap-1 font-mono text-[11px] text-emerald-800">
-                    <FileCheck2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Bukti Foto: {report.photoPath}</span>
-                  </span>
-                ) : null}
-
                 <span className="inline-flex items-center gap-1 text-[11px] text-stone-500 tabular-nums">
                   <Clock className="h-3 w-3" aria-hidden="true" />
-                  <span>{formatWibTimestamp(report.createdAtIso)}</span>
+                  <span>{formatWib(report.createdAtIso, 'Baru saja')}</span>
                 </span>
               </div>
+
+              {report.photoPath ? (
+                <div className="mt-4 max-w-md">
+                  <EvidencePhoto src={report.photoPath} alt={`Foto bukti laporan ${report.title}`} />
+                </div>
+              ) : null}
 
               {/* Official Response / Triage Note */}
               {report.responseNote ? (
@@ -1236,14 +1159,14 @@ export function WhistleblowerPortal({
                 <button
                   type="button"
                   onClick={() => setTriagingReport(null)}
-                  className="inline-flex min-h-11 items-center justify-center rounded-xl border border-stone-300 px-4 py-2 text-sm font-semibold text-stone-700 hover:bg-stone-50"
+                  className="inline-flex min-h-12 items-center justify-center rounded-xl border border-stone-300 px-4 py-2 text-sm font-semibold text-stone-700 hover:bg-stone-50"
                 >
                   Batal
                 </button>
                 <button
                   type="submit"
                   disabled={isTriaging}
-                  className="inline-flex min-h-11 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-5 py-2 text-sm font-bold text-white hover:bg-emerald-800 disabled:opacity-60"
+                  className="inline-flex min-h-12 items-center justify-center gap-2 rounded-xl bg-emerald-700 px-5 py-2 text-sm font-bold text-white hover:bg-emerald-800 disabled:opacity-60"
                 >
                   <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                   <span>

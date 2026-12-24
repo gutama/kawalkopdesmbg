@@ -4,9 +4,6 @@ import React, { useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
-  Building2,
-  ChefHat,
-  Eye,
   Menu,
   ShieldCheck,
   Sprout,
@@ -15,13 +12,7 @@ import {
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useSession } from '@/components/session-provider';
-import type { UserRole } from '@/lib/session';
-
-const ROLE_ICON: Record<UserRole, React.ComponentType<{ className?: string }>> = {
-  KOPERASI_ADMIN: Building2,
-  SPPG_STAFF: ChefHat,
-  PUBLIC_OBSERVER: Eye,
-};
+import { ROLE_ICON } from '@/components/role-icon';
 
 /**
  * Responsive application header containing the KawalKopdesMBG brand identity,
@@ -33,7 +24,7 @@ export function AppHeader() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   return (
-    <header className="sticky top-0 z-40 border-b border-stone-200 bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/85">
+    <header className="z-40 md:sticky md:top-0 border-b border-stone-200 bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/85">
       {/* Top Demo Persona Switcher Bar */}
       <div className="bg-emerald-950 text-stone-100">
         <div className="mx-auto flex max-w-7xl flex-col gap-2 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:px-6 lg:px-8">
@@ -43,8 +34,8 @@ export function AppHeader() {
               Mode Simulasi Peran
             </span>
             <span className="font-medium text-white">{persona.name}</span>
-            <span className="hidden text-emerald-200 md:inline">•</span>
-            <span className="hidden text-emerald-200 md:inline">
+            <span className="hidden text-emerald-200 xl:inline">•</span>
+            <span className="hidden text-emerald-200 xl:inline">
               {persona.organization}
             </span>
           </div>
@@ -52,7 +43,7 @@ export function AppHeader() {
           <div
             role="group"
             aria-label="Pilih Peran Pengguna"
-            className="grid grid-cols-3 gap-1.5 sm:flex sm:items-center"
+            className="grid grid-cols-2 gap-1.5 min-[420px]:grid-cols-3 sm:flex sm:flex-wrap sm:items-center"
           >
             {personas.map((item) => {
               const Icon = ROLE_ICON[item.role];
@@ -64,7 +55,7 @@ export function AppHeader() {
                   onClick={() => setRole(item.role)}
                   aria-pressed={isActive}
                   className={cn(
-                    'inline-flex min-h-12 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 sm:min-h-10 sm:text-xs',
+                    'inline-flex min-h-12 items-center justify-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold transition-all focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-400 sm:text-xs',
                     isActive
                       ? 'bg-emerald-600 text-white shadow-sm ring-1 ring-emerald-400'
                       : 'bg-emerald-900/70 text-emerald-100 hover:bg-emerald-800 hover:text-white',
